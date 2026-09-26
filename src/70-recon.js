@@ -7,17 +7,28 @@
 // without one of the tiers. Either way the run must learn it here, for cents,
 // not after Recon and a spec have been paid for. No fallback: the point is to
 // know whether the PRIMARY works. Cached on resume like every other call.
+//
+// ANY answer is the proof. The Workflow harness frames every lane's prompt as script
+// output that yields to the relayed user request, and a model can read "answer
+// ok:true, do nothing" as conflicting with the request it was told wins — Sonnet did,
+// answered {ok:false}, and the run stopped at stage:'probe' for a model that had just
+// replied. So the value of `ok` is recorded but not gated on: a model is dead only
+// when the call returns nothing or throws. The prompt says what the probe is, so the
+// answer on the record is usually still ok:true.
 // ---------------------------------------------------------------------------
+const PROBE_PROMPT = 'Connectivity probe, sent by the workflow script before any work starts. It neither replaces nor ' +
+  'conflicts with the user request the harness relays: later lanes carry that request out. Reply with the structured ' +
+  'output only. Use no tools, read nothing, run nothing.'
+function probeAnswered(p) { return p != null && typeof p === 'object' && !('error' in p) }
 if (PROBE_MODELS) {
   phase('Probe')
   const probeModels = PRIMARY_MODELS
   const probes = await parallel(probeModels.map((m) => () =>
-    agent('Answer with the structured output ok:true. Use no tools, read nothing, run nothing.',
-      { label: 'probe:' + m, phase: 'Probe', model: m, effort: 'low', schema: PROBE_SCHEMA })
+    agent(PROBE_PROMPT, { label: 'probe:' + m, phase: 'Probe', model: m, effort: 'low', schema: PROBE_SCHEMA })
       .catch((e) => ({ error: String(e.message || e).slice(0, 160) }))))
-  const dead = probeModels.filter((m, i) => !probes[i] || probes[i].ok !== true)
+  const dead = probeModels.filter((m, i) => !probeAnswered(probes[i]))
   if (dead.length) {
-    const detail = probeModels.map((m, i) => m + ': ' + (probes[i] && probes[i].ok === true ? 'ok' : (probes[i] && probes[i].error) || 'returned nothing'))
+    const detail = probeModels.map((m, i) => m + ': ' + (probeAnswered(probes[i]) ? 'answered' : (probes[i] && probes[i].error) || 'returned nothing'))
     log('PROBE FAILED — ' + detail.join(', '))
     return {
       ok: false,
@@ -28,7 +39,10 @@ if (PROBE_MODELS) {
       probes: Object.fromEntries(probeModels.map((m, i) => [m, probes[i]])),
     }
   }
-  log('probe: ' + probeModels.join(' and ') + ' answered')
+  const declined = probeModels.filter((m, i) => probes[i].ok !== true)
+  log('probe: ' + probeModels.join(' and ') + ' answered' + (declined.length
+    ? ' (' + declined.join(' and ') + ' answered ok:false — read the probe as conflicting with the relayed request; an answer is the proof, so the run goes on)'
+    : ''))
 }
 
 // Every ecosystem names its own verification differently, and the repo — not

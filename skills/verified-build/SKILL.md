@@ -195,7 +195,9 @@ API-key (non-subscription) account a model alias can be disabled for the organis
 and on a subscription a plan may lack a tier; either used to surface fifteen agents deep
 as a wall of nulls. A result with `ok:false, stage:'probe'` names the model and says
 where to look (the console's model settings, or the key in `ANTHROPIC_API_KEY`); report
-that and stop. Nothing beyond the probes was spent. `probeModels:false` skips it.
+that and stop. Nothing beyond the probes was spent. `probeModels:false` skips it. Any
+answer counts: the harness frames the probe as script output subordinate to your relayed
+request, and a model may answer `ok:false` to it; it answered, so the run goes on.
 
 **Dependencies on the box:** `git` (every lane commits and diffs; Recon runs
 `git --version` and reports its absence as "not a git repository"), and whatever the

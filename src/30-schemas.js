@@ -179,7 +179,7 @@ const PROBE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: ['ok'],
-  properties: { ok: { type: 'boolean' } },
+  properties: { ok: { type: 'boolean', description: 'true: you received this probe and could reply. Any reply at all is what the engine checks; the value is only recorded.' } },
 }
 
 const PATCH_SCHEMA = {

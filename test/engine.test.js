@@ -159,6 +159,16 @@ test('a probe that throws is reported the same way, and probeModels:false skips 
   assert.equal(labels[0], 'recon')
 })
 
+test('a probe that answers ok:false still proves the model usable: the run goes on to recon', async () => {
+  // The Workflow harness frames every lane's prompt as script output that must yield to the
+  // relayed user request; a model can read the probe as conflicting with that request and
+  // answer ok:false. It answered, so it is usable. Only nothing or a throw is a dead model.
+  const { out, labels, logs } = await run(BASE_ARGS, { 'probe:sonnet': { ok: false } })
+  assert.notEqual(out.stage, 'probe')
+  assert.ok(labels.includes('recon'), 'recon ran after the probe')
+  assert.ok(logs.some((l) => /probe: sonnet and opus answered/.test(l)), 'the probe log names both models as answered')
+})
+
 test('recon gates: dirty tree and trunk stop the run with stage recon', async () => {
   const d = await run(BASE_ARGS, { recon: { ...RECON, dirty: true, dirty_summary: ' M a.js' } })
   assert.equal(d.out.ok, false); assert.equal(d.out.stage, 'recon'); assert.match(d.out.error, /dirty/)

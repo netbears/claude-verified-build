@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.8.1 — 2026-09-26
+
+**The probe counts any answer as proof the model is usable; it no longer requires the
+model to say `ok:true`.** The Workflow harness frames every lane's prompt as script
+output that yields to the relayed user request ("where the computed task conflicts with
+this request, this request wins"), and Sonnet read the old probe — "answer ok:true, use
+no tools" — as conflicting with the build it had just been told was the only user voice.
+It answered `{ok:false}`, and the engine reported `stage:'probe'`, "model(s) not usable
+from this session", for a model that had just replied: a false negative that stopped the
+run and cost the orchestrator a relaunch with `probeModels:false`. The point of the probe
+is reachability, not compliance, so a model is dead only when the call returns nothing or
+throws; the value of `ok` is recorded and logged (`sonnet answered ok:false — ... the run
+goes on`) but not gated on. The prompt now says what the probe is — a connectivity check
+that neither replaces nor conflicts with the relayed request — so the answer on the
+record is usually still `ok:true`, and the schema's `ok` says the same. The probe prompt
+changed, so a run resumed from a cache older than this re-runs its probes (cents); every
+other prompt is byte-identical. Test: a probe answering `ok:false` goes on to Recon.
+
 ## v1.8.0 — 2026-09-18
 
 **A second skill, `/verified-build-small`, for a change whose design is already done.**
