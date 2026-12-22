@@ -10,7 +10,7 @@ phase('Implement')
 function outOfBudget(stage, extra) {
   log('stopping before ' + stage + ': ' + Math.round(budget.remaining() / 1000) + 'k tokens left in the turn\'s budget')
   return { ok: false, stage: stage, error: 'token budget nearly exhausted before ' + stage + ' (' + Math.round(budget.remaining() / 1000) + 'k left); nothing past this point ran',
-    base_sha: BASE, diff_command: DIFF_CMD, recon: recon, documents: documentsReport(),
+    workdir: ROOT || null, base_sha: BASE, diff_command: DIFF_CMD, recon: recon, documents: documentsReport(),
     plan: planReport(),
     lane_errors: laneErrors, ...(extra || {}) }
 }
@@ -154,6 +154,9 @@ const notImplemented = built.filter((b) => !b.impl).map((b) => b.slice.id)
 if (neverRan.length) log('WARNING: ' + neverRan.length + ' slice(s) never ran (the runtime dropped their group): ' + neverRan.join(', '))
 if (notImplemented.length) log('WARNING: ' + notImplemented.length + ' slice(s) had no implementer result after the fallback: ' + notImplemented.join(', '))
 // Both agents of a handed-back slice count: either may have edited another slice's file.
+for (const r of built.flatMap((b) => [b.impl, b.earlier]).flatMap((i) => (i && i.slice_results) || [])) {
+  if (Array.isArray(r.files_touched)) r.files_touched = r.files_touched.map((f) => relativeTo(f, ROOT))
+}
 const violations = footprintViolations(built.flatMap((b) => (b.earlier ? [{ slice: b.slice, impl: b.earlier }, b] : [b])), groups)
 if (violations.length) log('WARNING: ' + violations.length + ' undeclared file(s) touched inside another group\'s footprint: ' +
   violations.map((v) => v.slice + ' -> ' + v.file + ' (declared by ' + v.collides_with.join(', ') + ')').join('; '))

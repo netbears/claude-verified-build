@@ -127,7 +127,7 @@ const recon = await callAgent(
     '',
     '0. TOOLS. Run `git --version`. If git is missing, report is_git_repo:false and say so in dirty_summary.',
     '1. GIT STATE. Run these and report exactly what they say:',
-    '   `git rev-parse --is-inside-work-tree`, `git rev-parse HEAD`,',
+    '   `git rev-parse --is-inside-work-tree`, `git rev-parse --show-toplevel`, `git rev-parse HEAD`,',
     '   `git rev-parse --abbrev-ref HEAD`, `git status --porcelain`',
     '   For is_trunk, work out this repo\'s ACTUAL shared trunk rather than assuming a name —',
     '   `git symbolic-ref refs/remotes/origin/HEAD` is the usual answer, and CI config or',
@@ -203,7 +203,20 @@ if (recon.is_git_repo !== true) {
   return {
     ok: false,
     stage: 'recon',
-    error: 'not a git repository (or git is not installed — recon ran `git --version`; see dirty_summary). Every lane here commits and diffs, so a repo is required. Run `git init` and make a first commit, or launch from inside the repo.',
+    error: (WORKDIR ? WORKDIR + ' is ' : '') + 'not a git repository (or git is not installed — recon ran `git --version`; see dirty_summary). Every lane here commits and diffs, so a repo is required. Run `git init` and make a first commit, or launch from inside the repo.',
+    recon: recon,
+  }
+}
+// The checkout every path and commit of this run belongs to. With a workdir it has to be that
+// folder, to the letter: Recon that looked anywhere else means every lane after it would too.
+const ROOT = String(recon.toplevel || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+if (WORKDIR && ROOT !== WORKDIR) {
+  return {
+    ok: false,
+    stage: 'recon',
+    error: 'args.workdir is ' + WORKDIR + ', but the checkout recon found itself in is ' + (ROOT || 'unknown') + '. Nothing was built. Pass the root of the ' +
+      'worktree exactly as `git -C <folder> rev-parse --show-toplevel` prints it (a subfolder, or a path through a symbolic link, does not match), and launch it as a NEW run: a resume would replay this answer.',
+    workdir: WORKDIR,
     recon: recon,
   }
 }
@@ -219,7 +232,7 @@ if (recon.dirty === true && !ALLOW_DIRTY) {
   return {
     ok: false,
     stage: 'recon',
-    error: 'working tree is dirty. Several agents commit concurrently and the adversary reviews the combined diff, so pre-existing changes would be attributed to this run. Commit or stash first, or pass allowDirty:true if the changes are genuinely part of the task.',
+    error: 'working tree is dirty. Several agents commit concurrently and the adversary reviews the combined diff, so pre-existing changes would be attributed to this run. Commit them first (or stash them, when no other checkout of this repo has a build running: the stash is shared), or pass allowDirty:true if the changes are genuinely part of the task.',
     dirty_summary: recon.dirty_summary || '',
     recon: recon,
   }
@@ -247,7 +260,7 @@ const TEST_LINE = CHECK_CMD
   : 'Recon found NOTHING executable in this repo (' + (recon.ecosystem || 'unknown ecosystem') + '). Do not invent a command. ' +
   'Verification here is necessarily read-only: say so plainly instead of implying you ran something.'
 
-log('repo: ' + (recon.ecosystem || 'unknown') + ' on ' + (recon.branch || '?') +
+log('repo: ' + (recon.ecosystem || 'unknown') + ' on ' + (recon.branch || '?') + (ROOT ? ' in ' + ROOT : '') +
   ' @ ' + BASE.slice(0, 8) + (HAS_CHECKS ? ' | check: ' + CHECK_CMD : ' | NO EXECUTABLE CHECKS'))
 if (!HAS_CHECKS) {
   log('WARNING: nothing executable to run. Review degrades to reading the diff; ' +

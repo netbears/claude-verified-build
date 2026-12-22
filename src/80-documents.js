@@ -73,6 +73,7 @@ function ownerGate(stage, questions, docPath) {
     ok: true,
     paused: true,
     stage: stage,
+    workdir: ROOT || null,
     questions: open,
     document: docPath,
     how_to_resume: 'Ask the user each question (recommended option first), then relaunch this workflow with the SAME script ' +

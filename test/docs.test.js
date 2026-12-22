@@ -10,6 +10,7 @@ const { SRC } = require('./load-helpers')
 const read = (...p) => fs.readFileSync(path.join(__dirname, '..', ...p), 'utf8')
 const FULL = read('skills', 'verified-build', 'SKILL.md')
 const SMALL = read('skills', 'verified-build-small', 'SKILL.md')
+const PARALLEL = read('skills', 'verified-build', 'parallel-runs.md')
 // First cells of the argument table ("| `a` / `b` | default | meaning |").
 function documented(md) {
   const start = md.indexOf('| arg | default | meaning |')
@@ -32,6 +33,15 @@ test('every arg a skill documents is one the engine reads', () => {
 
 test('no skill text contains a dollar sign before a digit: the loader would replace it with an argument', () => {
   for (const md of [FULL, SMALL]) assert.equal(/\$\d/.test(md), false)
+})
+
+test('both skills send the orchestrator to the guide for several runs, and the installer brings it along', () => {
+  assert.match(FULL, /`parallel-runs\.md` in this skill's folder/)
+  assert.match(SMALL, /`\.\.\/verified-build\/parallel-runs\.md`/)
+  assert.match(PARALLEL, /`workdir`/)
+  const install = read('install.sh')
+  assert.match(install, /cp "\$PARALLEL" "\$T\/skills\/verified-build\/parallel-runs\.md"/)
+  assert.match(install, /scp -q "\$PARALLEL" "\$HOST:\$DIR\/skills\/verified-build\/parallel-runs\.md"/)
 })
 
 test('the worker agent exists under the name the engine asks for, and has the tools the lanes use', () => {

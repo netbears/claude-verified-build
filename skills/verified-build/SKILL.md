@@ -1,6 +1,6 @@
 ---
 name: verified-build
-description: Run a multi-agent build from an idea, a spec or a plan. From an idea, Opus writes the spec, a second Opus attacks it and folds its findings in, then the same for a plan that is a contract (numbered requirements, interfaces, behaviours, tests; no code); then one fresh agent per task writes the code in parallel, two reviewers attack the combined diff at once (one traces every requirement to code and a test, one hunts defects and re-runs the repo's check), and one patch round closes the critical and major findings (the rest come back to you). The run chooses its own models and effort: its agents rate how hard each task is and what a mistake would cost, and the engine picks Sonnet, Opus or Fable and the effort for every lane from that; any of it can be pinned, and docModels:better puts both document reviewers on Fable whatever the rating. Works on any git repo in any language or ecosystem — application code, Terraform/OpenTofu, Helm, shell, SQL. Use when the user asks to build, refactor, migrate or fix something non-trivial with verification — "build X with the workflow", "/verified-build", "run the verified build", "implement this and have it reviewed properly", "turn this idea into a spec, a plan and a build". Not for one-line fixes.
+description: Run a multi-agent build from an idea, a spec or a plan. From an idea, Opus writes the spec, a second Opus attacks it and folds its findings in, then the same for a plan that is a contract (numbered requirements, interfaces, behaviours, tests; no code); then one fresh agent per task writes the code in parallel, two reviewers attack the combined diff at once (one traces every requirement to code and a test, one hunts defects and re-runs the repo's check), and one patch round closes the critical and major findings (the rest come back to you). The run chooses its own models and effort: its agents rate how hard each task is and what a mistake would cost, and the engine picks Sonnet, Opus or Fable and the effort for every lane from that; any of it can be pinned, and docModels:better puts both document reviewers on Fable whatever the rating. Several runs can work side by side, each in its own git worktree. Works on any git repo in any language or ecosystem — application code, Terraform/OpenTofu, Helm, shell, SQL. Use when the user asks to build, refactor, migrate or fix something non-trivial with verification — "build X with the workflow", "/verified-build", "run the verified build", "implement this and have it reviewed properly", "turn this idea into a spec, a plan and a build", "run these builds in parallel". Not for one-line fixes.
 ---
 
 # /verified-build — agree what must be true, build it, then attack it
@@ -117,7 +117,7 @@ looks for the same cause elsewhere, and re-runs the inputs that worked before. T
 reviewer reads the whole diff again and runs the check. There is no per-slice and no
 per-patch verifier: they repeated what the next gate does.
 
-**The tree is shared.** Every agent works in this session's checkout. Implementers and
+**The tree is shared.** Every agent works in this session's checkout, or in `workdir`. Implementers and
 patchers commit **by pathspec** and never sweep, so a sibling's staged file never rides into
 their commit. A file an implementer touched outside its slice that another slice had declared
 comes back in `footprint_violations` and counts against the run. A check command that two
@@ -155,18 +155,19 @@ one from something that executed. Only decline outright if the change is trivial
 ## Pre-flight
 
 The workflow's agents all share **this session's working directory** and commit into
-whatever branch is checked out here.
+whatever branch is checked out here, unless `workdir` names another checkout.
 
-**Recon enforces three things for you** and aborts before spending anything on
+**Recon enforces these for you** and aborts before spending anything on
 implementation, returning `ok:false` with a `stage:'recon'` explanation:
 
 - not a git repo, or a repo with no commits yet → stop
 - dirty working tree → stop (override: `allowDirty:true`)
 - checked out on the repo's shared trunk → stop (override: `allowTrunk:true`)
+- `workdir` given, and Recon does not find itself at the root of that checkout → stop
 
 It works the trunk out from the repo — `origin/HEAD`, the default branch, CI rules —
 rather than assuming the name is `main`. When it stops, fix the cause and relaunch; do not
-reach for the override just to get moving. All three are free to check yourself first
+reach for the override just to get moving. They are free to check yourself first
 (`git status --porcelain`, `git branch --show-current`).
 
 **The engine also checks, for cents, that what it needs is usable from this session**: one
@@ -239,6 +240,7 @@ it as **the bar the work must clear**.
 | `from` | `idea` | `idea` \| `spec` \| `plan`: where the run starts (`slices` is `/verified-build-small`) |
 | `spec` / `plan` | — | the path of an existing document when `from` is `spec` or `plan` and `task` is not itself that path |
 | `testCmd` | discovered by Recon | exact command every lane runs; overrides discovery |
+| `workdir` | the session's folder | absolute path of the checkout this run works in, as `git rev-parse --show-toplevel` prints it there. Needed when several runs are live at once |
 | `planStyle` | `contract` | `contract` = no code in the plan; `code` = complete code in every task, as before v2.0.0 |
 | `docRounds` | `1` | adversarial review-and-fold-in rounds per document the engine writes (0 = write, no review; max 2) |
 | `trackDocs` | Recon decides | `true` = commit the documents; `false` = keep them in `.verified-build/`, outside git |
@@ -400,11 +402,27 @@ finishes. **Do not poll it, do not re-invoke it, and never write the result
 yourself** — `/workflows` is where the user watches live progress. If they ask
 before the notification lands, say it is still running.
 
-**Do not `cd` this session into another directory while a run is live.** The lanes run
-their shell commands in this session's working directory, so a `cd` into a second
-worktree moves the running lanes with it: a patch has landed on the wrong branch that way,
+**Do not move this session into another directory while a run without `workdir` is live.** An agent
+starts in the folder the session is in at that moment, so a `cd` or an `EnterWorktree` takes the
+agents that start later along: a patch has landed on the wrong branch that way,
 and a reviewer has checked the wrong tree. Work elsewhere with absolute paths or a
 subshell (`(cd other && ...)`, `git -C other ...`).
+
+**A second run beside this one** is fine when it has a worktree of its own: see the next section.
+
+## Several runs at once
+
+Independent builds can run side by side from one session, each in its own git worktree, with
+`workdir` naming it. **Read `parallel-runs.md` in this skill's folder before you start the second
+one**: a run knows nothing of the others, so the separate databases and ports, the version and
+migration numbers, the merge order and the review of the two together are yours. In short:
+
+- One worktree and branch per run, made with `git worktree add`, never two runs in one checkout.
+  `workdir` on each of them, and the session parked in a folder that is none of them.
+- Each `task` says what the other run builds and which files are not its own.
+- They merge one at a time, with the full check after each, because every review saw one build only.
+
+One feature is still one run: it already builds up to fifteen slices at a time.
 
 ## Reading the result
 
@@ -425,7 +443,7 @@ word is kept as `claimed_clean`).
   `error` says which and what to do. Usually nothing ran; when it was Fable, probed late, the
   documents may be written, and the relaunch in `error` replays them.
 - `stage:'recon'` — the run never started: report the reason (dirty tree, trunk, not a
-  repo, git missing) and what to do about it, rather than describing it as a failed build.
+  repo, git missing, not where `workdir` says) and what to do about it, rather than describing it as a failed build.
 - `stage:'spec'` / `'plan'` — a document writer returned nothing after its fallback, or
   the author recording the owner's answers did (the document still says "pending owner").
 - `stage:'spec-review'` / `'plan-review'` — a document reviewer returned nothing, or its
@@ -500,6 +518,8 @@ Otherwise report these, in this order:
    Opus".
 9. **`timing`** — expect `null` figures: the sandbox exposes no clock. The run's wall
    clock is the task notification's `duration_ms`.
+
+`workdir` says which checkout all this is in, in the pauses too: with several runs live, name it.
 
 Then give the user the diff command from `diff_command` so they can read the whole
 thing themselves — after you have closed the leftovers, so the diff they read is the

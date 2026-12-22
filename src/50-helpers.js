@@ -22,6 +22,32 @@ function normPath(p) {
   return out.join('/')
 }
 
+// args.workdir as the engine uses it: '' when it was not given, else an absolute path with
+// forward slashes and no slash at the end. Anything else is refused before a token is spent:
+// a relative path would be resolved against wherever the session happens to stand, which is
+// what the argument exists to rule out.
+function workdirArg(raw) {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim())) return ''
+  const p = typeof raw === 'string' ? raw.trim().replace(/\\/g, '/').replace(/\/+$/, '') : ''
+  if (!/^(\/|[A-Za-z]:\/)[^\n\r]+$/.test(p) || p.split('/').includes('..')) {
+    throw new Error('build-verify-patch: args.workdir must be the absolute path of a checkout, as `git rev-parse --show-toplevel` prints it there; got ' + JSON.stringify(raw))
+  }
+  return p
+}
+
+// One word for the shell: quoted only when it holds something the shell would act on.
+function shellWord(p) {
+  return /^[\w@%+=:,./-]+$/.test(p) ? p : "'" + p.replace(/'/g, "'\\''") + "'"
+}
+
+// A lane that types absolute paths reports them too, and "/work/app/src/a.js" against a
+// declared "src/a.js" would read as two files: two agents in one file, or a collision nobody
+// sees. Only a path under the root changes.
+function relativeTo(p, root) {
+  const f = String(p == null ? '' : p).trim().replace(/\\/g, '/')
+  return root && f.startsWith(root + '/') ? f.slice(root.length + 1) : String(p == null ? '' : p)
+}
+
 // Two declared paths overlap when they are the same file, when one is a directory
 // holding the other ("modules/vpc" vs "modules/vpc/main.tf" — the slicer is told to
 // declare directories for Terraform modules), or when one is a glob that could match

@@ -176,13 +176,14 @@ const TASK_BRIEF = (FROM === 'slices' ? TASK_SUMMARY_IN : '') || String(plan.tas
 // Two-dot: literally "everything added between BASE and HEAD". Three-dot would
 // route through merge-base, which is identical while history stays linear and
 // quietly different the moment it does not.
-const DIFF_CMD = 'git diff ' + BASE + '..HEAD'
+const DIFF_CMD = 'git ' + (WORKDIR ? '-C ' + shellWord(WORKDIR) + ' ' : '') + 'diff ' + BASE + '..HEAD'
 
 if (plan.notes && plan.notes.length) log('planner notes: ' + plan.notes.join(' | '))
 if (plan.uncovered && plan.uncovered.length) {
   log('planner left uncovered: ' + plan.uncovered.join(' | '))
 }
 
+plan.slices = plan.slices.map((s) => ({ ...s, files: (s.files || []).map((f) => relativeTo(f, ROOT)) }))
 const groups = groupByFileConflict(plan.slices)
 const biggestGroup = longestChain(groups)
 // The plan block the cost-gate pause, an out-of-budget stop and the final report carry.
@@ -256,6 +257,7 @@ if (!APPROVE_ESTIMATE && !withinCeiling) {
     ok: true,
     paused: true,
     stage: 'estimate',
+    workdir: ROOT || null,
     estimate: estimate,
     how_to_resume: 'Show the user the estimate (expected, the low–high band, what is measured vs assumed) and ask whether to ' +
       'proceed. On yes, relaunch this workflow with the SAME script and resumeFromRunId, and args identical plus ' +

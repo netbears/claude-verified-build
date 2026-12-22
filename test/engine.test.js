@@ -1438,3 +1438,88 @@ test('the prompts ask for what the tables need', async () => {
   const sliced = await run(SLICED)
   assert.match(promptIn(sliced.calls, 'slice'), /routine: mechanical[\s\S]*critical: adversarial or unbounded input/)
 })
+
+// --- several runs at once: args.workdir -------------------------------------------------
+const WD = '/work/wt/app-b'
+const AT_WD = { ...RECON, toplevel: WD }
+
+test('workdir stands in front of every lane\'s prompt, the fallback\'s too, and nowhere without it', async () => {
+  const { out, calls } = await run({ ...BASE_ARGS, workdir: WD + '/', approveEstimate: true }, { recon: AT_WD,
+    'impl:t1': (label) => (/:fb-/.test(label) ? { slice_results: [{ id: 't1', status: 'done', commit_sha: 'c1', files_touched: [], checks_run: 'x', checks_passed: true }] } : null) })
+  assert.equal(out.paused, false)
+  const lanes = calls.filter((c) => !c.label.startsWith('probe:'))
+  assert.ok(lanes.some((c) => c.label === 'impl:t1:fb-fable'), 'the fallback ran')
+  for (const c of lanes) {
+    assert.ok(c.prompt.startsWith('WHERE YOU WORK'), c.label)
+    assert.ok(c.prompt.includes('`cd ' + WD + ' && `'), c.label)
+  }
+  for (const c of calls.filter((x) => x.label.startsWith('probe:'))) assert.ok(!c.prompt.includes(WD), c.label)
+  const without = await run({ ...BASE_ARGS, approveEstimate: true })
+  for (const c of without.calls) assert.ok(!/WHERE YOU WORK/.test(c.prompt), c.label)
+})
+
+test('a run that is not where workdir says stops at recon, before any document', async () => {
+  for (const toplevel of ['/work/wt/app-a', undefined, '', WD + '/packages/x', '/work/wt/app-b-2']) {
+    const { out, labels } = await run({ ...BASE_ARGS, workdir: WD }, { recon: { ...RECON, toplevel } })
+    assert.equal(out.ok, false)
+    assert.equal(out.stage, 'recon')
+    assert.ok(out.error.includes(WD), out.error)
+    assert.match(out.error, /NEW run/, 'a resume would replay the wrong answer')
+    assert.equal(labels[labels.length - 1], 'recon', 'nothing after recon was paid for')
+  }
+  const repo = await run({ ...BASE_ARGS, workdir: WD }, { recon: { ...RECON, is_git_repo: false, toplevel: '' } })
+  assert.match(repo.out.error, /not a git repository/)
+  assert.ok(repo.out.error.includes(WD), 'and says which folder it looked at')
+})
+
+test('a workdir that is not an absolute path is refused before anything is spent', async () => {
+  for (const workdir of ['../app-b', 'app-b', '~/app-b', '/', '/work/../app-b', '/work/a\nb', 7, {}]) {
+    let calls = 0
+    await assert.rejects(engine({ ...BASE_ARGS, workdir }, async () => { calls++ }, async () => [], () => {}, () => {}, () => {}, { total: null, spent: () => 0, remaining: () => Infinity }), /workdir/)
+    assert.equal(calls, 0)
+  }
+})
+
+test('workdir is in every result a parallel orchestrator has to tell apart, and the diff command works from any folder', async () => {
+  const gate = await run({ ...BASE_ARGS, workdir: WD }, { recon: AT_WD })
+  assert.equal(gate.out.stage, 'estimate')
+  assert.equal(gate.out.workdir, WD)
+  const asked = await run({ ...BASE_ARGS, workdir: WD }, { recon: { ...AT_WD, owner_questions: [
+    { id: 'Q1', question: 'q', options: [{ label: 'a', consequence: 'x' }, { label: 'b', consequence: 'y' }], recommended: 'a', why: 'w' }] } })
+  assert.equal(asked.out.stage, 'idea')
+  assert.equal(asked.out.workdir, WD)
+  const { out, logs } = await run({ ...BASE_ARGS, workdir: WD, approveEstimate: true }, { recon: AT_WD })
+  assert.equal(out.workdir, WD)
+  assert.equal(out.diff_command, 'git -C ' + WD + ' diff ' + SHA + '..HEAD')
+  assert.ok(logs[0].includes(WD), 'the progress view names the folder first: ' + logs[0])
+  const plain = await run({ ...BASE_ARGS, approveEstimate: true }, { recon: { ...RECON, toplevel: '/work/app' } })
+  assert.equal(plain.out.workdir, '/work/app', 'without the argument it is the checkout recon found')
+  assert.equal(plain.out.diff_command, 'git diff ' + SHA + '..HEAD')
+})
+
+test('a folder name the shell would split is quoted wherever a lane has to type it', async () => {
+  const dir = "/work/my app's"
+  const { out, calls } = await run({ ...BASE_ARGS, workdir: dir, approveEstimate: true }, { recon: { ...RECON, toplevel: dir } })
+  assert.ok(calls.find((c) => c.label === 'recon').prompt.includes("`cd '/work/my app'\\''s' && `"))
+  assert.equal(out.diff_command, "git -C '/work/my app'\\''s' diff " + SHA + '..HEAD')
+})
+
+test('absolute paths under the checkout are the same files as relative ones: collisions and patch groups see through them', async () => {
+  const { out, labels } = await run({ ...SLICED, workdir: WD }, { recon: AT_WD,
+    slice: { shared_context: 'ctx', task_summary: 'brief', uncovered: [], slices: [SLICES[0], { ...SLICES[1], files: [WD + '/src/b.js'] }] },
+    'impl:s1': { slice_results: [{ id: 's1', status: 'done', commit_sha: 'c1', files_touched: [WD + '/src/a.js', WD + '/src/b.js'], checks_run: 'x', checks_passed: true }] },
+    'adversary:r0': { clean: false, diff_reviewed: true, executed: true, commands_run: 'x', output_tail: 'ok', summary: 'two', findings: [
+      { id: 'F1', severity: 'major', file: WD + '/src/a.js', claim: 'bug', failure_scenario: 'x' },
+      { id: 'F2', severity: 'major', file: 'src/a.js', claim: 'bug 2', failure_scenario: 'y' }] } })
+  assert.deepEqual(out.footprint_violations.map((v) => [v.slice, v.file, v.collides_with]), [['s1', 'src/b.js', ['s2']]])
+  assert.ok(labels.includes('patch:r0:F1+r0:F2'), 'one patcher for the one file: ' + labels.join(','))
+  assert.deepEqual(out.plan.slices[1].files, ['src/b.js'])
+})
+
+test('the defect hunt looks for commits that went to another checkout or came from one, with workdir or without', async () => {
+  for (const extra of [{}, { workdir: WD }]) {
+    const { calls } = await run({ ...BASE_ARGS, ...extra, approveEstimate: true }, { recon: AT_WD })
+    assert.match(calls.find((c) => c.label === 'adversary:r0').prompt, /git merge-base --is-ancestor/)
+    assert.ok(!/merge-base --is-ancestor/.test(calls.find((c) => c.label === 'requirements:r0').prompt))
+  }
+})

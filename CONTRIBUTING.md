@@ -1,6 +1,7 @@
 # Contributing
 
 The set is small on purpose: two skill files (`verified-build`, `verified-build-small`), the
+guide both use when several runs are live (`skills/verified-build/parallel-runs.md`), the
 one engine both drive, and the agent type its lanes run as
 (`agents/verified-build-worker.md`). Most changes are a prompt edit, a knob, or a row in the
 token profile. This is how to make one without breaking the copies that run it.
@@ -70,6 +71,11 @@ part, never the built file — `check.sh` fails when the two disagree.
 - **The worker agent is part of the engine.** A lane that needs a tool must find it in
   `agents/verified-build-worker.md`; a tool added there is paid for by every lane on every
   turn, so add one only when a lane cannot work without it.
+- **A lane does not know where it is.** `agent()` takes no folder, and a lane starts wherever the
+  session stands at that moment. `callAgent` puts `workdir` in front of every prompt
+  (`inWorkdir`), so a prompt says "this checkout" and never a path of its own; a raw `agent()`
+  call that uses tools would run in the wrong tree. Paths that come back go through `relativeTo`
+  before anything compares them.
 - **No lane throws.** `callAgent` turns every failure into `null` plus a `lane_errors`
   entry; every caller handles `null`. A raw `agent()` call belongs only in the probe,
   where a fallback would hide exactly what is being checked.
@@ -109,7 +115,7 @@ part, never the built file — `check.sh` fails when the two disagree.
 
 ## What not to do
 
-- Do not add a plugin, package or network dependency. An install is four file copies.
+- Do not add a plugin, package or network dependency. An install is five file copies.
 - Do not make the engine repo-specific. Recon exists so that nothing else has to know what
   the repo is.
 - Do not answer an owner question or approve a cost gate inside the engine or the skill's

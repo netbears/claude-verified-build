@@ -53,6 +53,7 @@ const RECON_SCHEMA = {
   required: ['is_git_repo', 'head_sha', 'branch', 'is_trunk', 'dirty', 'ecosystem', 'verify_commands', 'has_executable_checks', 'today', 'stakes', 'stakes_why'],
   properties: {
     is_git_repo: { type: 'boolean', description: 'True only if `git rev-parse --is-inside-work-tree` succeeded.' },
+    toplevel: { type: 'string', description: 'Exactly what `git rev-parse --show-toplevel` printed in the checkout this run works in; empty when it is not a git repository.' },
     head_sha: { type: 'string', description: 'Full sha from `git rev-parse HEAD`, or empty if there are no commits yet.' },
     branch: { type: 'string', description: 'From `git rev-parse --abbrev-ref HEAD`.' },
     is_trunk: {

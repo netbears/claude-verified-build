@@ -1,5 +1,34 @@
 # Changelog
 
+## v2.2.0 — 2026-12-22
+
+**Several runs can work side by side from one session, each in its own git worktree.** A workflow
+agent has no folder of its own: it starts wherever the session stands at that moment. So a second
+run shared its checkout with the first, and a session that moved took its agents along: in 4 of
+122 past runs some agents started in another folder than the first ones.
+
+- **New argument `workdir`**: the absolute path of the checkout a run works in. It stands in front of
+  every agent's prompt, fallbacks included, with what two builds on one machine can take from each
+  other (the shared stash, ports, processes, temporary files). Without it no prompt mentions a folder.
+- **Recon proves it.** `recon.toplevel` is new, and with `workdir` it has to be that folder to the
+  letter, or the run stops at `stage:'recon'`. A path that is not absolute is refused before the probe.
+- **The defect hunt looks for strays**, with `workdir` or without: a commit a report names that is
+  not on the branch, and a commit on the branch that nobody names.
+- **Absolute paths count as the files they are.** An agent that reported `/work/app/src/a.js` used to
+  miss a collision with a declared `src/a.js`, and two findings on one file went to two patchers.
+- **`workdir` is in the result**, in every pause too, and `diff_command` works from any folder.
+- **New guide, `skills/verified-build/parallel-runs.md`**, for the orchestrator of either skill: when a
+  second run is worth it, separate databases and ports, numbers both would claim, where the session
+  stands, pauses and resumes, merging one at a time, and the review of the two together that no run
+  makes. `install.sh` copies five files now.
+
+Tried with real agents on the implementer's prompt: two at once in sibling worktrees of one repo, every
+command and commit in the right one. No whole run has been measured with `workdir` yet.
+
+Upgrading: the recon and defect-hunt prompts changed, so a paused v2.1.0 run has to be resumed from its
+own script, as always. Sessions need no restart for `workdir`; the worker agent's own reminder of it
+is read at the next start.
+
 ## v2.1.0 — 2026-12-22
 
 **The run picks its own models and effort, stage by stage and slice by slice.** Agents rate the

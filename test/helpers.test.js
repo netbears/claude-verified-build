@@ -7,7 +7,7 @@ const H = loadHelpers([
   'normPath', 'expandBraces', 'pathsOverlap', 'declaredFiles', 'groupByFileConflict',
   'severityRank', 'mergePrices', 'priceOf', 'lineCost', 'estimateRun',
   'namespaced', 'parseAnswers', 'collectForOrchestrator', 'looksLikePath',
-  'footprintViolations', 'patchFootprint', 'judgeReview', 'timingByPhase',
+  'footprintViolations', 'patchFootprint', 'judgeReview', 'timingByPhase', 'workdirArg', 'shellWord', 'relativeTo',
 ], { consts: ['LEVELS', 'STAKES', 'STAKES_ITEM', 'STAKES_WHY_ITEM', 'DEFAULT_PRICES', 'EFFORT_TOKENS', 'QUESTION_ITEMS', 'RECON_SCHEMA'] })
 
 test('recon must report today as a YYYY-MM-DD date: required, with a pattern the runtime enforces', () => {
@@ -18,6 +18,30 @@ test('recon must report today as a YYYY-MM-DD date: required, with a pattern the
 })
 
 const ids = (groups) => groups.map((g) => g.slices.map((s) => s.id).join('>'))
+
+test('workdirArg takes an absolute path and nothing else', () => {
+  assert.equal(H.workdirArg(undefined), '')
+  assert.equal(H.workdirArg(null), '')
+  assert.equal(H.workdirArg('  '), '')
+  assert.equal(H.workdirArg('/work/app//'), '/work/app')
+  assert.equal(H.workdirArg('C:\\work\\app\\'), 'C:/work/app')
+  for (const bad of ['app', './app', '~/app', '/', 'C:/', '/a/../b', '/a\nb', 7, {}, ['/a']]) assert.throws(() => H.workdirArg(bad), /workdir/, JSON.stringify(bad))
+})
+
+test('shellWord quotes only what the shell would split or expand', () => {
+  assert.equal(H.shellWord('/work/app-b_2.0'), '/work/app-b_2.0')
+  assert.equal(H.shellWord('/work/my app'), "'/work/my app'")
+  assert.equal(H.shellWord("/work/it's"), "'/work/it'\\''s'")
+  assert.equal(H.shellWord('/work/$HOME'), "'/work/$HOME'")
+})
+
+test('relativeTo strips the checkout from a path under it and leaves every other path alone', () => {
+  assert.equal(H.relativeTo('/work/app/src/a.js', '/work/app'), 'src/a.js')
+  assert.equal(H.relativeTo('/work/app-2/src/a.js', '/work/app'), '/work/app-2/src/a.js')
+  assert.equal(H.relativeTo('src/a.js', '/work/app'), 'src/a.js')
+  assert.equal(H.relativeTo('/work/app/src/a.js', ''), '/work/app/src/a.js')
+  assert.equal(H.relativeTo('C:\\work\\app\\a.js', 'C:/work/app'), 'a.js')
+})
 
 test('normPath collapses separators, ./ and .. segments', () => {
   assert.equal(H.normPath('./src/a.py'), 'src/a.py')

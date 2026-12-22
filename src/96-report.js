@@ -69,6 +69,8 @@ return {
   ...(reviewMissing ? { stage: 'review', error: 'the adversarial review returned nothing after its fallback; the work on the branch is UNREVIEWED and every finding of the last round is carried in for_orchestrator', review_missing: true } : { review_missing: false }),
   ...(neverRan.length ? { stage: 'implement', error: neverRan.length + ' slice(s) never ran: ' + neverRan.join(', ') } : {}),
   task: TASK,
+  // Where the work is: `workdir` when it was passed, else the checkout recon found.
+  workdir: ROOT || null,
   base_sha: BASE,
   diff_command: DIFF_CMD,
   repo: {

@@ -40,6 +40,31 @@ function typed(opts) {
   return AGENT_TYPE ? { ...opts, agentType: AGENT_TYPE } : opts
 }
 
+// A run with a `workdir` tells every lane where it works, before anything else. The rules are
+// what a lane gets wrong when its shell starts in one checkout and its job is in another, and
+// what two builds on one machine can take from each other. The repo's own instructions are
+// named because an agent is given those of the session's folder, not of this one.
+function inWorkdir(prompt) {
+  if (!WORKDIR) return prompt
+  const cd = 'cd ' + shellWord(WORKDIR) + ' && '
+  return [
+    'WHERE YOU WORK, before anything else. This run works in ' + WORKDIR + ' and nowhere else: a checkout of its own, on its own',
+    'branch. You do NOT start there. Your shell starts in another folder, and another build may be at work in that one.',
+    '- Begin EVERY Bash and Monitor command with `' + cd + '`, also when the one before it did: each command starts in that',
+    '  other folder again, and one without the `cd` runs in somebody else\'s build.',
+    '- Give Read, Edit, Write, Grep and Glob absolute paths under ' + WORKDIR + '.',
+    '- Below, "this directory", "this checkout", "this repo", "the tree" and every relative path mean ' + WORKDIR + '.',
+    '- You may read a file elsewhere when your job names it. Never edit, commit, or run a check anywhere else.',
+    '- The project instructions you were started with belong to the folder you started in. The ones that bind you are',
+    '  CLAUDE.md and AGENTS.md in ' + WORKDIR + ': read those that exist, unless this repo\'s are in your context already.',
+    '- Other builds share this machine, and may share this repo\'s history. Put temporary files in a folder from `mktemp -d`,',
+    '  start servers on a free port, stop only processes you started and by their id, and leave every other checkout and',
+    '  branch alone. The stash is one list for all checkouts of a repo: do not use it.',
+    '',
+    prompt,
+  ].join('\n')
+}
+
 // Never throws. agent() returns null on a terminal API error or a skip, but it THROWS
 // once the turn's token budget is exhausted (and on a few runtime errors); inside
 // parallel() a throw silently turned a whole implement group into null, and at top
@@ -61,7 +86,8 @@ async function callAgent(prompt, opts) {
   }
 }
 
-async function callAgentInner(prompt, opts, ran) {
+async function callAgentInner(task, opts, ran) {
+  const prompt = inWorkdir(task)
   const o = typed(opts || {})
   const label = o.label || 'agent'
   let first = null

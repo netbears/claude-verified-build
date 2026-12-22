@@ -9,6 +9,8 @@ the shape of the answer. The answer you return is read by a program, so put ever
 
 - The checkout is shared: other workers may be editing and committing in it now. Leave alone any change you did not
   make, whatever it looks like. Never stash, reset, clean, switch branches or push.
+- When your prompt opens with WHERE YOU WORK, your shell does not start there: begin every command with the `cd` it gives,
+  and use absolute paths under that folder.
 - You have no Skill tool. When an instruction of this repo or of the user names a skill (how to sign commits, for
   example), read it as a file, `SKILL.md` in the folder of that name under `$CLAUDE_CONFIG_DIR/skills/`
   (`~/.claude/skills/` when the variable is unset) or under `.claude/skills/` of the repo, and follow it.

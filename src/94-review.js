@@ -96,6 +96,11 @@ function reviewPrompt(lens, roundLabel, extra) {
       '  error a check was supposed to surface; a value hardcoded where it should be derived.',
       '- Commit messages, comments and documents that carry finding ids, slice numbers, internal paths or names that do not',
       '  belong in this repo: read `git log ' + BASE.slice(0, 12) + '..HEAD`.',
+      '- Work that went to another checkout, or came from one. Run `git merge-base --is-ancestor <sha> HEAD` on every commit the',
+      '  reports name. One that is not on this branch, and whose change is not in the diff either, is a critical finding: say',
+      '  where it is (`git branch -a --contains <sha>`; a sha git does not know is in another repo) and give `git cherry-pick`',
+      '  of it here as the fix. A commit in the log above that no report names and that is not one of this run\'s documents',
+      '  belongs to somebody else: a finding too, for the orchestrator to settle; no patcher removes it.',
       '- Defects in whatever idiom this repo is written in, not just general-purpose code smells. For infrastructure',
       '  that means things like a resource replaced where it should be updated in place, state or lifecycle rules',
       '  dropped, a hardcoded account/region/environment, a secret committed, a permission widened beyond the task,',
@@ -123,7 +128,8 @@ function reviewPrompt(lens, roundLabel, extra) {
 function stampReview(rev, n) {
   if (!rev) return rev
   const judged = judgeReview(rev, HAS_CHECKS)
-  return { ...judged, findings: namespaced('r' + n, judged.findings) }
+  const here = judged.findings.map((f) => ({ ...f, ...(f.file ? { file: relativeTo(f.file, ROOT) } : {}), ...(Array.isArray(f.files) ? { files: f.files.map((x) => relativeTo(x, ROOT)) } : {}) }))
+  return { ...judged, findings: namespaced('r' + n, here) }
 }
 
 phase('Review')

@@ -282,6 +282,24 @@ within that proceeds without a round trip and the orchestrator says the figure a
 above it, the run pauses at the cost gate exactly as the full one does. Pass the user's own
 ceiling as `maxUsd` when they named one.
 
+### Several runs at once
+
+Both skills can run beside another run from the same session, each in its own git worktree:
+
+```js
+Workflow({ name: 'build-verify-patch', args: { workdir: '/work/wt/app-export', task: '…' } })
+Workflow({ name: 'build-verify-patch', args: { workdir: '/work/wt/app-import', task: '…' } })
+```
+
+The Workflow runtime gives an agent no folder of its own: it starts wherever the session stands at that
+moment. `workdir` is put in front of every agent's prompt; Recon has to prove it is at the root of
+that checkout, or the run stops before anything is designed or built; and the defect hunt looks for commits that
+went to another checkout or came from one. It is an instruction with checks around it, not a sandbox.
+
+What no run can see is the orchestrator's: ports and databases, version and migration numbers both
+would claim, the merge order, and a review of the two together. `skills/verified-build/parallel-runs.md`
+is the list. One feature is still one run, which already builds up to fifteen slices at a time.
+
 ### Which one to reach for
 
 | | `/verified-build` | `/verified-build-small` |
@@ -301,12 +319,13 @@ both run headless in the background.
 
 ```
 skills/verified-build/SKILL.md     the entry point: pre-flight, the arguments, the pauses, how to read a result
+skills/verified-build/parallel-runs.md   several runs at once: when, how to set them up, what they share, how to bring them together
 skills/verified-build-small/SKILL.md   the small entry point: you write the slices; no spec, no plan, no slicer
 agents/verified-build-worker.md    the agent type every lane runs as: the few tools the lanes use, so each starts small
 workflows/build-verify-patch.js    the engine: one deterministic Workflow script, plain JS, no dependencies — BUILT from src/, do not edit
 src/NN-<part>.js                   the engine's source, one part per concern (the auto-decide tables, knobs, lanes, schemas, doctrine, helpers, estimate, then a part per phase)
 build.js                           assembles src/ into the engine (`node build.js`); `--check` says whether the committed engine is stale
-install.sh                         checks the tools, runs check.sh, copies the four files into Claude config dirs (local or user@host:dir)
+install.sh                         checks the tools, runs check.sh, copies the five files into Claude config dirs (local or user@host:dir)
 check.sh                           build check, syntax check of the engine, then the tests
 test/helpers.test.js               the pure helpers (path overlap, grouping, prices, the level and stakes tables, the review verdict, the orchestrator's list) in isolation
 test/engine.test.js                the whole engine run against a stubbed runtime: every pause, gate and failure path
@@ -319,7 +338,7 @@ CHANGELOG.md                       what changed, by version
 CI runs `./check.sh` on every push (`.gitlab-ci.yml`, and `.github/workflows/check.yml`
 on the mirror).
 
-The four installed files travel together. The names differ on purpose: an
+The five installed files travel together. The names differ on purpose: an
 identically-named workflow would shadow a skill in the registry and skip its pre-flight.
 
 ## Install
@@ -330,8 +349,8 @@ identically-named workflow would shadow a skill in the registry and skip its pre
 ./install.sh cloud:~/.claude-stonks             # a remote box, via scp
 ```
 
-`install.sh` copies both skills, the engine and the worker agent — four files, four
-checksums. Then restart every Claude Code session that will use it, a resident one on a
+`install.sh` copies both skills, the guide for several runs, the engine and the worker agent —
+five files, five checksums. Then restart every Claude Code session that will use it, a resident one on a
 server included: skills and agent types are read at session start, and a run in a session
 that does not know the worker agent stops at the probe (`agentType:''` runs without it).
 Every copy should be byte-identical; `install.sh` prints the checksums so you can see it.
@@ -373,7 +392,7 @@ cheap end.
 
 ## What a run executes, and where
 
-Every agent works in **the session's checkout**, on the branch checked out there, with the
+Every agent works in **the session's checkout**, or in the one `workdir` names, on the branch checked out there, with the
 tools the session has. Recon finds the repo's check commands — CI config, Makefile,
 package scripts — and runs exactly one of them, the fastest real one, once, under a
 three-minute cap, before naming it the check every later lane runs; so launching on a

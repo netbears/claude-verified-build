@@ -9,6 +9,15 @@ if (!TASK) {
   throw new Error('build-verify-patch: no task. Pass args:{task:"..."} or a plain string.')
 }
 const TEST_CMD = String(input.testCmd || '').trim()
+// The checkout this run works in, when that is not the folder the session is in. agent() takes
+// no folder: a lane starts wherever the SESSION is at that moment, not where the run was
+// launched. So a second run started from the same session shares its folder with the first, and
+// a session that moves takes its lanes along (in 4 of 122 past runs some lanes started in
+// another folder than the first ones). With `workdir` the folder stands in front of every
+// lane's prompt (inWorkdir), Recon has to prove it is there before anything is designed, and
+// the defect hunt looks for commits that went astray. Without it no prompt mentions a folder.
+const WORKDIR = workdirArg(input.workdir)
+if (WORKDIR) log('workdir: ' + WORKDIR)
 const WAVE = Number(input.wave) > 0 ? Math.min(Number(input.wave), 16) : 15
 // 2026-09-11: default 1, was 2. Measured over six runs (25h of wall clock, ~2.3B cached
 // tokens): the patch rounds were 46% of the time and 51% of the tokens, and the SECOND

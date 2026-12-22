@@ -52,14 +52,15 @@ checking each one before code is written.
 
 Same engine, same gates, so the same checks apply before you launch.
 
-**Recon enforces three of these and aborts before spending anything on implementation**, returning
+**Recon enforces these and aborts before spending anything on implementation**, returning
 `ok:false` with `stage:'recon'`:
 
 - not a git repo, or a repo with no commits yet → stop
 - dirty working tree → stop (override: `allowDirty:true`)
 - checked out on the repo's shared trunk → stop (override: `allowTrunk:true`)
+- `workdir` given, and Recon does not find itself at the root of that checkout → stop
 
-Those three cost nothing to check yourself first (`git status --porcelain`,
+They cost nothing to check yourself first (`git status --porcelain`,
 `git branch --show-current`) — glance before you launch rather than paying for a
 Recon abort.
 
@@ -195,6 +196,7 @@ Workflow({
 | `sharedContext` | — | optional; everything every implementer must know (patchers get only the brief, as in every mode). The engine appends Recon's check command, layout notes and conventions to it itself; when the slicer runs, yours goes ahead of the slicer's |
 | `taskSummary` | — | optional, at most ~250 words; the brief implementers and patchers get instead of the full `task`. Omit it and they get the full `task` |
 | `testCmd` | discovered by Recon | exact command every lane runs; overrides discovery, and Recon's "nothing executable" |
+| `workdir` | the session's folder | absolute path of the checkout this run works in, as `git rev-parse --show-toplevel` prints it there. Needed when several runs are live at once |
 | `maxUsd` | **`30`** in this skill | a ceiling in USD at API list prices; the cost gate passes without pausing when the expected total is within it. Pass the user's own ceiling here when they named one; `0` is not a valid ceiling — omit the arg to always pause |
 | `approveEstimate` | `false` | pass `true` on the resume after the cost gate to start implementing |
 | `maxRounds` | `1` | max review→patch→re-review rounds (capped at 4; `0` = review only, no patching) |
@@ -253,11 +255,16 @@ finishes. **Do not poll it, do not re-invoke it, and never write the result
 yourself** — `/workflows` is where the user watches live progress. If they ask
 before the notification lands, say it is still running.
 
-**Do not `cd` this session into another directory while a run is live.** The lanes run
-their shell commands in this session's working directory, so a `cd` into a second
-worktree moves the running lanes with it: a patch has landed on the wrong branch that way,
+**Do not move this session into another directory while a run without `workdir` is live.** An agent
+starts in the folder the session is in at that moment, so a `cd` or an `EnterWorktree` takes the
+agents that start later along: a patch has landed on the wrong branch that way,
 and a reviewer has checked the wrong tree. Work elsewhere with absolute paths or a
 subshell (`(cd other && ...)`, `git -C other ...`).
+
+**A second run beside this one**, small or full, is fine when it has a git worktree of its own and
+`workdir` names it. Read `../verified-build/parallel-runs.md` (from this skill's folder) before you
+start it: separate databases and ports, shared version numbers, the merge order and the review of
+the two together are yours. Changes that belong together are slices of one run, not two runs.
 
 ## Reading the result
 

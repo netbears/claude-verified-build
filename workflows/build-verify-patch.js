@@ -173,6 +173,15 @@ if (!TASK) {
   throw new Error('build-verify-patch: no task. Pass args:{task:"..."} or a plain string.')
 }
 const TEST_CMD = String(input.testCmd || '').trim()
+// The checkout this run works in, when that is not the folder the session is in. agent() takes
+// no folder: a lane starts wherever the SESSION is at that moment, not where the run was
+// launched. So a second run started from the same session shares its folder with the first, and
+// a session that moves takes its lanes along (in 4 of 122 past runs some lanes started in
+// another folder than the first ones). With `workdir` the folder stands in front of every
+// lane's prompt (inWorkdir), Recon has to prove it is there before anything is designed, and
+// the defect hunt looks for commits that went astray. Without it no prompt mentions a folder.
+const WORKDIR = workdirArg(input.workdir)
+if (WORKDIR) log('workdir: ' + WORKDIR)
 const WAVE = Number(input.wave) > 0 ? Math.min(Number(input.wave), 16) : 15
 // 2026-09-11: default 1, was 2. Measured over six runs (25h of wall clock, ~2.3B cached
 // tokens): the patch rounds were 46% of the time and 51% of the tokens, and the SECOND
@@ -481,6 +490,31 @@ function typed(opts) {
   return AGENT_TYPE ? { ...opts, agentType: AGENT_TYPE } : opts
 }
 
+// A run with a `workdir` tells every lane where it works, before anything else. The rules are
+// what a lane gets wrong when its shell starts in one checkout and its job is in another, and
+// what two builds on one machine can take from each other. The repo's own instructions are
+// named because an agent is given those of the session's folder, not of this one.
+function inWorkdir(prompt) {
+  if (!WORKDIR) return prompt
+  const cd = 'cd ' + shellWord(WORKDIR) + ' && '
+  return [
+    'WHERE YOU WORK, before anything else. This run works in ' + WORKDIR + ' and nowhere else: a checkout of its own, on its own',
+    'branch. You do NOT start there. Your shell starts in another folder, and another build may be at work in that one.',
+    '- Begin EVERY Bash and Monitor command with `' + cd + '`, also when the one before it did: each command starts in that',
+    '  other folder again, and one without the `cd` runs in somebody else\'s build.',
+    '- Give Read, Edit, Write, Grep and Glob absolute paths under ' + WORKDIR + '.',
+    '- Below, "this directory", "this checkout", "this repo", "the tree" and every relative path mean ' + WORKDIR + '.',
+    '- You may read a file elsewhere when your job names it. Never edit, commit, or run a check anywhere else.',
+    '- The project instructions you were started with belong to the folder you started in. The ones that bind you are',
+    '  CLAUDE.md and AGENTS.md in ' + WORKDIR + ': read those that exist, unless this repo\'s are in your context already.',
+    '- Other builds share this machine, and may share this repo\'s history. Put temporary files in a folder from `mktemp -d`,',
+    '  start servers on a free port, stop only processes you started and by their id, and leave every other checkout and',
+    '  branch alone. The stash is one list for all checkouts of a repo: do not use it.',
+    '',
+    prompt,
+  ].join('\n')
+}
+
 // Never throws. agent() returns null on a terminal API error or a skip, but it THROWS
 // once the turn's token budget is exhausted (and on a few runtime errors); inside
 // parallel() a throw silently turned a whole implement group into null, and at top
@@ -502,7 +536,8 @@ async function callAgent(prompt, opts) {
   }
 }
 
-async function callAgentInner(prompt, opts, ran) {
+async function callAgentInner(task, opts, ran) {
+  const prompt = inWorkdir(task)
   const o = typed(opts || {})
   const label = o.label || 'agent'
   let first = null
@@ -632,6 +667,7 @@ const RECON_SCHEMA = {
   required: ['is_git_repo', 'head_sha', 'branch', 'is_trunk', 'dirty', 'ecosystem', 'verify_commands', 'has_executable_checks', 'today', 'stakes', 'stakes_why'],
   properties: {
     is_git_repo: { type: 'boolean', description: 'True only if `git rev-parse --is-inside-work-tree` succeeded.' },
+    toplevel: { type: 'string', description: 'Exactly what `git rev-parse --show-toplevel` printed in the checkout this run works in; empty when it is not a git repository.' },
     head_sha: { type: 'string', description: 'Full sha from `git rev-parse HEAD`, or empty if there are no commits yet.' },
     branch: { type: 'string', description: 'From `git rev-parse --abbrev-ref HEAD`.' },
     is_trunk: {
@@ -1105,6 +1141,32 @@ function normPath(p) {
     out.push(seg)
   }
   return out.join('/')
+}
+
+// args.workdir as the engine uses it: '' when it was not given, else an absolute path with
+// forward slashes and no slash at the end. Anything else is refused before a token is spent:
+// a relative path would be resolved against wherever the session happens to stand, which is
+// what the argument exists to rule out.
+function workdirArg(raw) {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim())) return ''
+  const p = typeof raw === 'string' ? raw.trim().replace(/\\/g, '/').replace(/\/+$/, '') : ''
+  if (!/^(\/|[A-Za-z]:\/)[^\n\r]+$/.test(p) || p.split('/').includes('..')) {
+    throw new Error('build-verify-patch: args.workdir must be the absolute path of a checkout, as `git rev-parse --show-toplevel` prints it there; got ' + JSON.stringify(raw))
+  }
+  return p
+}
+
+// One word for the shell: quoted only when it holds something the shell would act on.
+function shellWord(p) {
+  return /^[\w@%+=:,./-]+$/.test(p) ? p : "'" + p.replace(/'/g, "'\\''") + "'"
+}
+
+// A lane that types absolute paths reports them too, and "/work/app/src/a.js" against a
+// declared "src/a.js" would read as two files: two agents in one file, or a collision nobody
+// sees. Only a path under the root changes.
+function relativeTo(p, root) {
+  const f = String(p == null ? '' : p).trim().replace(/\\/g, '/')
+  return root && f.startsWith(root + '/') ? f.slice(root.length + 1) : String(p == null ? '' : p)
 }
 
 // Two declared paths overlap when they are the same file, when one is a directory
@@ -1816,7 +1878,7 @@ const recon = await callAgent(
     '',
     '0. TOOLS. Run `git --version`. If git is missing, report is_git_repo:false and say so in dirty_summary.',
     '1. GIT STATE. Run these and report exactly what they say:',
-    '   `git rev-parse --is-inside-work-tree`, `git rev-parse HEAD`,',
+    '   `git rev-parse --is-inside-work-tree`, `git rev-parse --show-toplevel`, `git rev-parse HEAD`,',
     '   `git rev-parse --abbrev-ref HEAD`, `git status --porcelain`',
     '   For is_trunk, work out this repo\'s ACTUAL shared trunk rather than assuming a name —',
     '   `git symbolic-ref refs/remotes/origin/HEAD` is the usual answer, and CI config or',
@@ -1892,7 +1954,20 @@ if (recon.is_git_repo !== true) {
   return {
     ok: false,
     stage: 'recon',
-    error: 'not a git repository (or git is not installed — recon ran `git --version`; see dirty_summary). Every lane here commits and diffs, so a repo is required. Run `git init` and make a first commit, or launch from inside the repo.',
+    error: (WORKDIR ? WORKDIR + ' is ' : '') + 'not a git repository (or git is not installed — recon ran `git --version`; see dirty_summary). Every lane here commits and diffs, so a repo is required. Run `git init` and make a first commit, or launch from inside the repo.',
+    recon: recon,
+  }
+}
+// The checkout every path and commit of this run belongs to. With a workdir it has to be that
+// folder, to the letter: Recon that looked anywhere else means every lane after it would too.
+const ROOT = String(recon.toplevel || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+if (WORKDIR && ROOT !== WORKDIR) {
+  return {
+    ok: false,
+    stage: 'recon',
+    error: 'args.workdir is ' + WORKDIR + ', but the checkout recon found itself in is ' + (ROOT || 'unknown') + '. Nothing was built. Pass the root of the ' +
+      'worktree exactly as `git -C <folder> rev-parse --show-toplevel` prints it (a subfolder, or a path through a symbolic link, does not match), and launch it as a NEW run: a resume would replay this answer.',
+    workdir: WORKDIR,
     recon: recon,
   }
 }
@@ -1908,7 +1983,7 @@ if (recon.dirty === true && !ALLOW_DIRTY) {
   return {
     ok: false,
     stage: 'recon',
-    error: 'working tree is dirty. Several agents commit concurrently and the adversary reviews the combined diff, so pre-existing changes would be attributed to this run. Commit or stash first, or pass allowDirty:true if the changes are genuinely part of the task.',
+    error: 'working tree is dirty. Several agents commit concurrently and the adversary reviews the combined diff, so pre-existing changes would be attributed to this run. Commit them first (or stash them, when no other checkout of this repo has a build running: the stash is shared), or pass allowDirty:true if the changes are genuinely part of the task.',
     dirty_summary: recon.dirty_summary || '',
     recon: recon,
   }
@@ -1936,7 +2011,7 @@ const TEST_LINE = CHECK_CMD
   : 'Recon found NOTHING executable in this repo (' + (recon.ecosystem || 'unknown ecosystem') + '). Do not invent a command. ' +
   'Verification here is necessarily read-only: say so plainly instead of implying you ran something.'
 
-log('repo: ' + (recon.ecosystem || 'unknown') + ' on ' + (recon.branch || '?') +
+log('repo: ' + (recon.ecosystem || 'unknown') + ' on ' + (recon.branch || '?') + (ROOT ? ' in ' + ROOT : '') +
   ' @ ' + BASE.slice(0, 8) + (HAS_CHECKS ? ' | check: ' + CHECK_CMD : ' | NO EXECUTABLE CHECKS'))
 if (!HAS_CHECKS) {
   log('WARNING: nothing executable to run. Review degrades to reading the diff; ' +
@@ -2024,6 +2099,7 @@ function ownerGate(stage, questions, docPath) {
     ok: true,
     paused: true,
     stage: stage,
+    workdir: ROOT || null,
     questions: open,
     document: docPath,
     how_to_resume: 'Ask the user each question (recommended option first), then relaunch this workflow with the SAME script ' +
@@ -2723,13 +2799,14 @@ const TASK_BRIEF = (FROM === 'slices' ? TASK_SUMMARY_IN : '') || String(plan.tas
 // Two-dot: literally "everything added between BASE and HEAD". Three-dot would
 // route through merge-base, which is identical while history stays linear and
 // quietly different the moment it does not.
-const DIFF_CMD = 'git diff ' + BASE + '..HEAD'
+const DIFF_CMD = 'git ' + (WORKDIR ? '-C ' + shellWord(WORKDIR) + ' ' : '') + 'diff ' + BASE + '..HEAD'
 
 if (plan.notes && plan.notes.length) log('planner notes: ' + plan.notes.join(' | '))
 if (plan.uncovered && plan.uncovered.length) {
   log('planner left uncovered: ' + plan.uncovered.join(' | '))
 }
 
+plan.slices = plan.slices.map((s) => ({ ...s, files: (s.files || []).map((f) => relativeTo(f, ROOT)) }))
 const groups = groupByFileConflict(plan.slices)
 const biggestGroup = longestChain(groups)
 // The plan block the cost-gate pause, an out-of-budget stop and the final report carry.
@@ -2803,6 +2880,7 @@ if (!APPROVE_ESTIMATE && !withinCeiling) {
     ok: true,
     paused: true,
     stage: 'estimate',
+    workdir: ROOT || null,
     estimate: estimate,
     how_to_resume: 'Show the user the estimate (expected, the low–high band, what is measured vs assumed) and ask whether to ' +
       'proceed. On yes, relaunch this workflow with the SAME script and resumeFromRunId, and args identical plus ' +
@@ -2832,7 +2910,7 @@ phase('Implement')
 function outOfBudget(stage, extra) {
   log('stopping before ' + stage + ': ' + Math.round(budget.remaining() / 1000) + 'k tokens left in the turn\'s budget')
   return { ok: false, stage: stage, error: 'token budget nearly exhausted before ' + stage + ' (' + Math.round(budget.remaining() / 1000) + 'k left); nothing past this point ran',
-    base_sha: BASE, diff_command: DIFF_CMD, recon: recon, documents: documentsReport(),
+    workdir: ROOT || null, base_sha: BASE, diff_command: DIFF_CMD, recon: recon, documents: documentsReport(),
     plan: planReport(),
     lane_errors: laneErrors, ...(extra || {}) }
 }
@@ -2976,6 +3054,9 @@ const notImplemented = built.filter((b) => !b.impl).map((b) => b.slice.id)
 if (neverRan.length) log('WARNING: ' + neverRan.length + ' slice(s) never ran (the runtime dropped their group): ' + neverRan.join(', '))
 if (notImplemented.length) log('WARNING: ' + notImplemented.length + ' slice(s) had no implementer result after the fallback: ' + notImplemented.join(', '))
 // Both agents of a handed-back slice count: either may have edited another slice's file.
+for (const r of built.flatMap((b) => [b.impl, b.earlier]).flatMap((i) => (i && i.slice_results) || [])) {
+  if (Array.isArray(r.files_touched)) r.files_touched = r.files_touched.map((f) => relativeTo(f, ROOT))
+}
 const violations = footprintViolations(built.flatMap((b) => (b.earlier ? [{ slice: b.slice, impl: b.earlier }, b] : [b])), groups)
 if (violations.length) log('WARNING: ' + violations.length + ' undeclared file(s) touched inside another group\'s footprint: ' +
   violations.map((v) => v.slice + ' -> ' + v.file + ' (declared by ' + v.collides_with.join(', ') + ')').join('; '))
@@ -3109,6 +3190,11 @@ function reviewPrompt(lens, roundLabel, extra) {
       '  error a check was supposed to surface; a value hardcoded where it should be derived.',
       '- Commit messages, comments and documents that carry finding ids, slice numbers, internal paths or names that do not',
       '  belong in this repo: read `git log ' + BASE.slice(0, 12) + '..HEAD`.',
+      '- Work that went to another checkout, or came from one. Run `git merge-base --is-ancestor <sha> HEAD` on every commit the',
+      '  reports name. One that is not on this branch, and whose change is not in the diff either, is a critical finding: say',
+      '  where it is (`git branch -a --contains <sha>`; a sha git does not know is in another repo) and give `git cherry-pick`',
+      '  of it here as the fix. A commit in the log above that no report names and that is not one of this run\'s documents',
+      '  belongs to somebody else: a finding too, for the orchestrator to settle; no patcher removes it.',
       '- Defects in whatever idiom this repo is written in, not just general-purpose code smells. For infrastructure',
       '  that means things like a resource replaced where it should be updated in place, state or lifecycle rules',
       '  dropped, a hardcoded account/region/environment, a secret committed, a permission widened beyond the task,',
@@ -3136,7 +3222,8 @@ function reviewPrompt(lens, roundLabel, extra) {
 function stampReview(rev, n) {
   if (!rev) return rev
   const judged = judgeReview(rev, HAS_CHECKS)
-  return { ...judged, findings: namespaced('r' + n, judged.findings) }
+  const here = judged.findings.map((f) => ({ ...f, ...(f.file ? { file: relativeTo(f.file, ROOT) } : {}), ...(Array.isArray(f.files) ? { files: f.files.map((x) => relativeTo(x, ROOT)) } : {}) }))
+  return { ...judged, findings: namespaced('r' + n, here) }
 }
 
 phase('Review')
@@ -3403,6 +3490,8 @@ return {
   ...(reviewMissing ? { stage: 'review', error: 'the adversarial review returned nothing after its fallback; the work on the branch is UNREVIEWED and every finding of the last round is carried in for_orchestrator', review_missing: true } : { review_missing: false }),
   ...(neverRan.length ? { stage: 'implement', error: neverRan.length + ' slice(s) never ran: ' + neverRan.join(', ') } : {}),
   task: TASK,
+  // Where the work is: `workdir` when it was passed, else the checkout recon found.
+  workdir: ROOT || null,
   base_sha: BASE,
   diff_command: DIFF_CMD,
   repo: {
