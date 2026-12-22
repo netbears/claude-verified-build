@@ -43,6 +43,8 @@ function reviewPrompt(lens, roundLabel, extra) {
     JSON.stringify(implReports, null, 2),
     '',
     (extra || ''),
+    (startHere.length ? 'START HERE, where past builds and the authors themselves say the trouble is likeliest:\n' + startHere.join('\n') +
+      '\nThen read the rest with the same care: 4 in 10 of the blocking defects in past builds were in slices nobody had marked.\n' : ''),
     'READ THE ACTUAL DIFF YOURSELF — do not review the reports:',
     '  ' + DIFF_CMD,
     'Set diff_reviewed:true only if you ran that and read the output.',
@@ -127,7 +129,7 @@ function stampReview(rev, n) {
 phase('Review')
 if (!budgetLeft(40000)) return outOfBudget('review', { never_ran: neverRan, not_implemented: notImplemented, implementation: implReports })
 function reviewLane(lens, label, roundLabel, extra) {
-  return callAgent(reviewPrompt(lens, roundLabel, extra), { label: label, phase: 'Review', model: CODE_JUDGE, effort: EFFORT, schema: REVIEW_SCHEMA })
+  return callAgent(reviewPrompt(lens, roundLabel, extra), { label: label, phase: 'Review', row: 'review', ...(lens === 'trace' ? settingFor('trace') : settingFor('hunt', HUNT_KEY)), schema: REVIEW_SCHEMA })
 }
 // A half that returned nothing after its fallback is not the end of the review, but the
 // run cannot be clean on the other half alone unless a later full re-review covers it.
@@ -199,6 +201,12 @@ while (
   const patchGroups = groupByFileConflict(take.map((f) => ({ id: f.id, files: patchFootprint(f), finding: f })))
   log('round ' + round + ': ' + take.length + ' finding(s) in ' + patchGroups.length + ' file-disjoint group(s), one patcher each')
 
+  // A critical finding, or one in a critical slice, gets the patcher more thinking.
+  function patchSetting(findings) {
+    const critical = findings.some((f) => f.severity === 'critical' || touchesCritical(f, plan.slices))
+    return settingFor('patch', critical ? 'critical' : 'normal')
+  }
+
   function patchSome(findings) {
     return callAgent(
         [
@@ -242,7 +250,7 @@ while (
           '- `results` has exactly one entry per finding, under the id you were given. Two findings with one cause get one fix',
           '  and two entries.',
         ].join('\n'),
-      { label: 'patch:' + findings.map((f) => f.id).join('+'), phase: 'Patch', model: PATCHER, effort: EFFORT, schema: PATCH_SCHEMA }
+      { label: 'patch:' + findings.map((f) => f.id).join('+'), phase: 'Patch', row: 'patch', ...patchSetting(findings), schema: PATCH_SCHEMA }
     ).then((p) => {
       const ids = findings.map((f) => f.id)
       return findings.map((f) => ({ finding: f, patch: patchResultFor(p && p.results, f.id, ids) }))

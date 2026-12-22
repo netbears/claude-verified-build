@@ -8,7 +8,7 @@ const H = loadHelpers([
   'severityRank', 'mergePrices', 'priceOf', 'lineCost', 'estimateRun',
   'namespaced', 'parseAnswers', 'collectForOrchestrator', 'looksLikePath',
   'footprintViolations', 'patchFootprint', 'judgeReview', 'timingByPhase',
-], { consts: ['DEFAULT_PRICES', 'QUESTION_ITEMS', 'RECON_SCHEMA'] })
+], { consts: ['LEVELS', 'STAKES', 'STAKES_ITEM', 'STAKES_WHY_ITEM', 'DEFAULT_PRICES', 'EFFORT_TOKENS', 'QUESTION_ITEMS', 'RECON_SCHEMA'] })
 
 test('recon must report today as a YYYY-MM-DD date: required, with a pattern the runtime enforces', () => {
   assert.ok(H.RECON_SCHEMA.required.includes('today'))
@@ -90,13 +90,34 @@ test('prices are the list prices read on 2026-12-22: fable costs twice opus, exc
 })
 
 test('estimateRun never returns NaN or null and sums the lines', () => {
-  const PROFILE = { implement: { model: 'sonnet', cache: 13, write: 0.17, out: 0.025, measured: true },
-    spec: { model: 'opus', cache: 10, write: 0.3, out: 0.03, measured: false } }
-  const e = H.estimateRun(PROFILE, H.DEFAULT_PRICES, { spec: 1 }, { implement: 3, unknown: 5, verify: 0 })
+  const PROFILE = { implement: { cache: 13, write: 0.17, out: 0.025, on: ['sonnet'] }, spec: { cache: 10, write: 0.3, out: 0.03, on: [] } }
+  const lane = { row: 'implement', model: 'sonnet', effort: 'high' }
+  const e = H.estimateRun(PROFILE, H.DEFAULT_PRICES, [{ row: 'spec', model: 'opus', effort: 'high' }],
+    [lane, lane, lane, { ...lane, row: 'unknown', n: 5 }, { ...lane, row: 'spec', n: 0 }])
   assert.ok(Number.isFinite(e.spent_usd) && e.spent_usd > 0)
   assert.ok(Number.isFinite(e.ahead_usd) && e.ahead_usd > 0)
   assert.equal(e.assumed_usd, e.spent_usd)
   assert.deepEqual(Object.keys(e.lines), ['done:spec', 'ahead:implement'])
+  assert.equal(e.lines['ahead:implement'].agents, 3)
+})
+
+test('a line is priced at the lane\'s own model, effort and size, and is measured only where a past run was', () => {
+  const P = { implement: { cache: 1, write: 0.1, out: 0.01, on: ['sonnet'] }, review: { cache: 1, write: 0.1, out: 0.01, on: ['opus', 'fable'], fable: { cache: 2, write: 0.2, out: 0.02 } } }
+  const one = (lane) => H.estimateRun(P, H.DEFAULT_PRICES, [], [lane]).lines
+  const at = (model, effort, size) => one({ row: 'implement', model, effort, ...(size ? { size } : {}) })['ahead:implement']
+  assert.equal(at('sonnet', 'high').measured, true)
+  assert.equal(at('sonnet', 'medium').measured, false, 'no past run was at medium')
+  assert.equal(at('opus', 'high').measured, false, 'no past implementer was on opus')
+  assert.equal(at('opus', 'high').usd, 0.9)       // 1 x 0.20 + 0.1 x 5 + 0.01 x 20
+  assert.equal(at('opus', 'medium').usd, 0.63)
+  assert.equal(at('opus', 'xhigh').usd, 1.13)
+  assert.equal(at('opus', 'high', 1.5).usd, 1.35)
+  assert.equal(one({ row: 'review', model: 'fable', effort: 'high' })['ahead:review'].cache_mtok, 2, 'fable has its own token count')
+  const two = one({ row: 'review', model: 'fable', effort: 'high' })
+  assert.equal(two['ahead:review'].usd, 3.2)      // 2 x 0.20 + 0.2 x 10 + 0.02 x 40
+  const both = H.estimateRun(P, H.DEFAULT_PRICES, [], [{ row: 'review', model: 'opus', effort: 'high' }, { row: 'review', model: 'opus', effort: 'xhigh', n: 2 }])
+  assert.deepEqual(Object.keys(both.lines), ['ahead:review', 'ahead:review (opus/xhigh)'])
+  assert.equal(both.ahead_usd, +(0.9 + both.lines['ahead:review (opus/xhigh)'].usd).toFixed(2), 'no line is lost from the total')
 })
 
 test('namespaced prefixes ids with the stage and drops duplicates', () => {
@@ -298,7 +319,8 @@ test('timingByPhase sums agent seconds per phase and keeps the lanes', () => {
 // v2.0.0
 // ---------------------------------------------------------------------------
 const V2 = loadHelpers(['requirementGaps', 'slicesFromPlan', 'longestChain', 'mergeReviews', 'withCoverageFindings', 'patchResultFor',
-  'chunk', 'runMetrics', 'docEditUnproven', 'severityRank', 'sliceArgErrors'])
+  'chunk', 'runMetrics', 'metricsByLevel', 'slicesOfFinding', 'normPath', 'expandBraces', 'pathsOverlap', 'levelOf', 'docEditUnproven', 'changedSha', 'severityRank', 'sliceArgErrors'],
+  { consts: ['LEVELS'] })
 
 test('requirementGaps compares ids without case or space, and tells a reasoned gap from a hole', () => {
   const g = V2.requirementGaps(
@@ -323,7 +345,7 @@ test('slicesFromPlan makes slices the orchestrator\'s own validator accepts, and
 test('sliceArgErrors refuses a risk it does not know and accepts none', () => {
   const s = { id: 's1', title: 'a', prompt: 'p', files: [], done_when: 'd' }
   assert.match(V2.sliceArgErrors([{ ...s, risk: 'easy' }], 15)[0], /risk "easy"/)
-  for (const risk of ['hard', 'routine', undefined]) assert.deepEqual(V2.sliceArgErrors([{ ...s, risk }], 15), [])
+  for (const risk of ['routine', 'standard', 'hard', 'critical', undefined]) assert.deepEqual(V2.sliceArgErrors([{ ...s, risk }], 15), [])
 })
 
 test('mergeReviews keeps both sets of findings apart, needs both to have read the diff, and keeps the tree state verbatim', () => {
@@ -359,7 +381,8 @@ test('runMetrics counts blocking findings only, and what a patch round left behi
   const f = (severity, re_raises) => ({ severity, ...(re_raises ? { re_raises } : {}) })
   const m = V2.runMetrics([{ risk: 'routine' }, {}], { findings: [f('critical'), f('major'), f('minor')], coverage: [{ status: 'missing' }] },
     { findings: [f('major', 'r0:F1'), f('major'), f('minor')] }, [{}])
-  assert.deepEqual(m, { slices: 2, hard_slices: 1, first_review_blocking: 2, first_review_blocking_per_slice: 1, requirement_gaps: 1,
+  assert.deepEqual(m, { slices: 2, by_level: { levels: { routine: { slices: 1, blocking: 0, handed_back: 0 }, hard: { slices: 1, blocking: 0, handed_back: 0 } }, blocking_without_a_slice: 2 },
+    first_review_blocking: 2, first_review_blocking_per_slice: 1, requirement_gaps: 1,
     after_patch_blocking: 2, after_patch_re_raised: 1, after_patch_new: 1 })
   assert.equal(V2.runMetrics([{}], { findings: [] }, { findings: [] }, []).after_patch_blocking, null)
   assert.equal(V2.runMetrics([], null, null, []).first_review_blocking_per_slice, null)
@@ -370,4 +393,109 @@ test('docEditUnproven: an untracked document proves its edit by a new sha256', (
   assert.match(V2.docEditUnproven(1, 'aaa', '', '.verified-build/specs/x.md', 'aaa', false), /did not change/)
   assert.match(V2.docEditUnproven(1, '', '', '.verified-build/specs/x.md', 'aaa', false), /no sha256/)
   assert.equal(V2.docEditUnproven(0, '', '', 'x', 'aaa', false), null)
+})
+
+// ----- Auto-decide ---------------------------------------------------------
+const A = loadHelpers(['fixedSetting', 'settle', 'levelOf', 'higher', 'raisedBy', 'findingsPerTask', 'taskLevel', 'lensesFor', 'handedBack', 'nextLevel', 'writerTaskOf', 'touchesCritical',
+  'slicesFromPlan', 'slicesOfFinding', 'metricsByLevel', 'normPath', 'expandBraces', 'pathsOverlap'], { consts: ['LEVELS', 'STAKES', 'AUTO_TABLE'] })
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+test('the table covers every key its job is asked for, with models and efforts that exist', () => {
+  const keys = { implement: [...A.LEVELS, 'beyond'], doc_write: A.STAKES, doc_review: A.STAKES, doc_edit: A.STAKES, slice: A.STAKES,
+    trace: A.STAKES, hunt: [...A.STAKES, 'critical'], patch: ['normal', 'critical'] }
+  assert.deepEqual(Object.keys(A.AUTO_TABLE).sort(), Object.keys(keys).sort())
+  for (const [job, want] of Object.entries(keys)) {
+    for (const k of want) {
+      const [model, effort] = A.AUTO_TABLE[job][k]
+      assert.ok(['sonnet', 'opus', 'fable'].includes(model) && EFFORTS.includes(effort), job + '/' + k)
+    }
+  }
+})
+
+test('no reviewer is ever below high, and no higher level or stake ever gets less than a lower one', () => {
+  const rank = ([m, e]) => ['sonnet', 'opus', 'fable'].indexOf(m) * 10 + EFFORTS.indexOf(e)
+  for (const job of ['doc_review', 'trace', 'hunt']) for (const [k, row] of Object.entries(A.AUTO_TABLE[job])) assert.ok(EFFORTS.indexOf(row[1]) >= 2, job + '/' + k)
+  const orders = { implement: [...A.LEVELS, 'beyond'], doc_write: A.STAKES, doc_review: A.STAKES, doc_edit: A.STAKES, trace: A.STAKES, hunt: ['low', 'normal', 'critical', 'high'], patch: ['normal', 'critical'] }
+  for (const [job, order] of Object.entries(orders)) {
+    const r = order.map((k) => rank(A.AUTO_TABLE[job][k]))
+    assert.deepEqual(r, [...r].sort((a, b) => a - b), job)
+  }
+})
+
+test('a pin wins over the table, and a model that is not allowed is made up for with effort', () => {
+  const t = A.AUTO_TABLE
+  assert.deepEqual(A.settle(t.hunt.high, {}), { model: 'fable', effort: 'high' })
+  assert.deepEqual(A.settle(t.hunt.high, { ceiling: 'opus' }), { model: 'opus', effort: 'xhigh' })
+  assert.deepEqual(A.settle(t.hunt.high, { model: 'opus' }), { model: 'opus', effort: 'xhigh' })
+  assert.deepEqual(A.settle(t.hunt.high, { model: 'opus', effort: 'low' }), { model: 'opus', effort: 'low' })
+  assert.deepEqual(A.settle(t.hunt.low, { model: 'fable', ceiling: 'opus' }), { model: 'fable', effort: 'high' }, 'the ceiling is for auto, not for the caller')
+  assert.deepEqual(A.settle(t.implement.critical, { model: 'fable' }), { model: 'fable', effort: 'high' })
+  assert.deepEqual(A.settle(t.implement.critical, { model: 'sonnet' }), { model: 'sonnet', effort: 'xhigh' })
+  assert.deepEqual(A.settle(t.implement.routine, { ceiling: 'opus' }), { model: 'sonnet', effort: 'medium' })
+})
+
+test('the plan review raises a task by what it found there, counts folded serious findings only, and never lowers', () => {
+  const f = (severity, tasks, disposition) => ({ severity, tasks, disposition: disposition || 'folded' })
+  const hits = A.findingsPerTask([{ review: { findings: [f('major', [1, 1, 2]), f('critical', [2]), f('major', [2]), f('minor', [3]), f('major', [3], 'withdrawn'), f('major')] } }, { review: null }, null])
+  assert.deepEqual(hits, { 1: 1, 2: 3 })
+  assert.deepEqual(A.findingsPerTask([{ review: { findings: [f('major', 2)] } }]), {}, 'a number where a list belongs is no task')
+  assert.equal(A.taskLevel('standard', 'standard', 0).level, 'standard')
+  assert.equal(A.taskLevel('standard', 'standard', 0).raised_because, '')
+  assert.equal(A.taskLevel('standard', 'standard', 2).level, 'hard')
+  assert.equal(A.taskLevel('standard', 'standard', 3).level, 'critical')
+  assert.equal(A.taskLevel('critical', 'critical', 9).level, 'critical')
+  assert.equal(A.taskLevel('critical', 'routine', 0).level, 'critical', 'a reviewer cannot lower it')
+  const twice = A.taskLevel('standard', 'hard', 1)
+  assert.equal(twice.level, 'hard', 'raised by the reviewer AND by the finding is one step, not two')
+  assert.match(twice.raised_because, /1 serious problem.*; the plan reviewer raised it/)
+  assert.equal(A.taskLevel('routine', 'critical', 1).raised_because, 'the plan reviewer raised it')
+  assert.equal(A.taskLevel(undefined, 'nonsense', 0).level, 'hard')
+})
+
+test('lensesFor: one reviewer only when the build is small and little is at stake', () => {
+  assert.equal(A.lensesFor('slices', 'normal', ['hard', 'hard', 'routine']), 1)
+  assert.equal(A.lensesFor('slices', 'normal', ['critical']), 2)
+  assert.equal(A.lensesFor('slices', 'high', ['routine']), 2)
+  assert.equal(A.lensesFor('idea', 'low', ['standard', 'hard']), 1)
+  assert.equal(A.lensesFor('idea', 'low', ['standard', 'critical']), 2)
+  assert.equal(A.lensesFor('idea', 'low', ['standard', 'standard', 'standard']), 2)
+  assert.equal(A.lensesFor('idea', 'normal', ['routine']), 2)
+})
+
+test('a slice goes to a stronger agent when it was too hard, not when it waits for a decision', () => {
+  const r = (status, blocked_by) => ({ slice_results: [{ id: 's', status, ...(blocked_by ? { blocked_by } : {}) }] })
+  assert.ok(A.handedBack(r('partial', 'too_hard')))
+  assert.ok(A.handedBack(r('failed')))
+  for (const x of [r('done'), r('done', 'too_hard'), r('partial'), r('failed', 'needs_decision'), r('failed', 'outside'), null, { slice_results: [] }]) assert.equal(A.handedBack(x), null)
+  assert.deepEqual(['routine', 'standard', 'hard', 'critical', undefined].map(A.nextLevel), ['hard', 'hard', 'critical', 'beyond', 'critical'])
+})
+
+test('a finding belongs to the slice of its requirement, else of its file, and is shared out when several fit', () => {
+  const S = [{ id: 'a', risk: 'critical', files: ['src/a.js', 'x.md'], covers: ['R1'] }, { id: 'b', files: ['src/b/'], covers: ['R2'] }, { id: 'c', risk: 'routine', files: ['x.md'], covers: [] }]
+  const at = (f) => A.slicesOfFinding(f, S).map((s) => s.id)
+  assert.deepEqual(at({ requirement: ' r2 ', file: 'src/a.js' }), ['b'])
+  assert.deepEqual(at({ requirement: 'R9', file: './src/a.js' }), ['a'])
+  assert.deepEqual(at({ file: 'src/b/deep/x.js' }), ['b'])
+  assert.deepEqual(at({ files: ['x.md'] }), ['a', 'c'])
+  assert.deepEqual(at({}), [])
+  assert.deepEqual(A.metricsByLevel(S, [{ file: 'x.md' }, { file: 'src/a.js' }, { file: 'nowhere' }], [{ slice: 'b' }]), {
+    levels: { critical: { slices: 1, blocking: 1.5, handed_back: 0 }, hard: { slices: 1, blocking: 0, handed_back: 1 }, routine: { slices: 1, blocking: 0.5, handed_back: 0 } },
+    blocking_without_a_slice: 1 })
+})
+
+test('writerTaskOf finds a task by its title, by its number when only the title was reworded, and admits when it is new', () => {
+  const before = [{ n: 1, title: 'Parser', risk: 'critical' }, { n: 2, title: 'Readme', risk: 'routine' }]
+  const moved = [{ n: 1, title: 'config' }, { n: 2, title: 'parser ' }, { n: 3, title: 'readme' }]
+  assert.deepEqual(moved.map((t) => (A.writerTaskOf(t, before, moved) || {}).risk), [undefined, 'critical', 'routine'])
+  const reworded = [{ n: 1, title: 'The parser' }, { n: 2, title: 'Readme' }]
+  assert.deepEqual(reworded.map((t) => A.writerTaskOf(t, before, reworded).risk), ['critical', 'routine'])
+  assert.equal(A.writerTaskOf({ n: 7, title: 'x' }, undefined, undefined), null)
+})
+
+test('touchesCritical asks the requirement and the file', () => {
+  const slices = [{ id: 'a', files: ['src/a.js'], covers: ['R1'], risk: 'critical' }, { id: 'b', files: ['src/b.js'], covers: ['R2'], risk: 'routine' }]
+  assert.equal(A.touchesCritical({ requirement: 'R1', file: 'src/b.js' }, slices), true)
+  assert.equal(A.touchesCritical({ requirement: 'R2', file: 'src/a.js' }, slices), true)
+  assert.equal(A.touchesCritical({ requirement: 'R2', file: 'src/b.js' }, slices), false)
+  assert.equal(A.touchesCritical({}, slices), false)
 })

@@ -5,16 +5,28 @@
 // ---------------------------------------------------------------------------
 phase('Slice')
 
+// The level a task is built at: what its writer said, raised by what the review said and
+// found (taskLevel).
+const taskLevels = {}
+if (AUTO && planDoc) {
+  const hits = findingsPerTask(documents.plan_reviews)
+  for (const t of planDoc.tasks) {
+    const writer = writerTaskOf(t, writerTasks, planDoc.tasks)
+    taskLevels[t.n] = taskLevel((writer || t).risk, t.risk, hits[t.n] || 0)
+  }
+}
+
 const PLAN_INDEX = planDoc
   ? 'THE PLAN DOCUMENT: ' + PLAN_PATH + '\nGlobal Constraints at lines ' + (planDoc.global_constraints_lines || '?') +
     '\nTASKS (one slice each unless a chain must be merged):\n' +
-    planDoc.tasks.map((t) => '  Task ' + t.n + ' — ' + t.title + ' — files: ' + (t.files || []).join(', ') + ' — lines ' + t.lines).join('\n')
+    planDoc.tasks.map((t) => '  Task ' + t.n + ' — ' + t.title + ' — files: ' + (t.files || []).join(', ') + ' — lines ' + t.lines +
+      (taskLevels[t.n] ? ' — level ' + taskLevels[t.n].level + (t.risk_why ? ': ' + t.risk_why : '') : '')).join('\n')
   : (PLAN_PATH ? 'THE PLAN DOCUMENT: ' + PLAN_PATH + ' — read it and index its tasks yourself.' : '')
 
 // A plan the engine wrote is converted when its tasks pass the same check the
 // orchestrator's slices do; one that fails it (more tasks than maxSlices, a task with no
 // title) goes to the slicer, which can merge and repair.
-const planSlices = planDoc ? slicesFromPlan(planDoc, PLAN_PATH, SPEC_PATH) : []
+const planSlices = planDoc ? slicesFromPlan(planDoc, PLAN_PATH, SPEC_PATH, taskLevels) : []
 const planSliceErrors = planDoc ? sliceArgErrors(planSlices, MAX_SLICES) : []
 if (planSliceErrors.length) log('the plan\'s tasks cannot be used as slices as they are, so the slicer runs: ' + planSliceErrors.join('; '))
 const PLAN_SLICES = planDoc && !planSliceErrors.length ? planSlices : null
@@ -31,6 +43,7 @@ if (SLICES_IN) {
       id: String(s.id).trim(), title: String(s.title).trim(), prompt: String(s.prompt).trim(),
       files: (s.files || []).map((f) => String(f).trim()), done_when: String(s.done_when).trim(),
       ...(s.risk ? { risk: s.risk } : {}),
+      ...(s.risk_why ? { risk_why: String(s.risk_why).trim() } : {}),
     })),
     uncovered: [],
     notes: [],
@@ -112,18 +125,29 @@ if (SLICES_IN) {
     'entry there makes the run not ok, so it holds ONLY dropped scope — never a caveat, a dependency note or a',
     'sentence saying nothing was dropped. Everything of that kind goes in `notes`.',
     '',
-    'Give every slice a `risk`: "routine" goes to a smaller model, "hard" to a stronger one. Routine is for work a',
-    'competent engineer would get right from the text alone (mechanical edits, configuration, copy, one more case of an',
-    'existing pattern). In doubt, hard.',
+    'Give every slice a `risk`: how likely a capable engineer is to get it wrong at the first try, even with care. It',
+    'decides which model writes the slice and how hard it thinks:',
+    ...LEVEL_RULE.map((l) => '  - ' + l),
+    'Judge the work, not its size or importance; in doubt between two, the higher. Say what makes it so in `risk_why`.',
+    (planDoc ? 'The plan\'s tasks are rated already, their review included: a slice has at least the highest level of its tasks. Name\nthose tasks in `tasks`.' : ''),
     '',
     'Write no code. Make no commits.',
   ].join('\n'),
-    { label: 'slice', phase: 'Slice', model: JUDGE, effort: EFFORT, schema: PLAN_SCHEMA }
+    { label: 'slice', phase: 'Slice', ...settingFor('slice'), row: 'slice', schema: PLAN_SCHEMA }
   )
 }
 
 if (!plan || !plan.slices || !plan.slices.length) {
   return { ok: false, stage: 'plan', error: 'planner returned no slices', plan, recon: recon }
+}
+
+// The slicer was told the levels; what it was told, the engine checks.
+if (planDoc && !PLAN_SLICES) {
+  plan.slices = plan.slices.map((s) => {
+    const top = (Array.isArray(s.tasks) ? s.tasks : []).filter((n) => taskLevels[n]).sort((a, b) => LEVELS.indexOf(taskLevels[b].level) - LEVELS.indexOf(taskLevels[a].level))[0]
+    if (top === undefined || higher(LEVELS, levelOf(s.risk), taskLevels[top].level) === levelOf(s.risk)) return s
+    return { ...s, risk: taskLevels[top].level, rated: levelOf(s.risk), raised_because: 'it builds task ' + top + ', which the plan and its review put at that level' }
+  })
 }
 
 // Without a slicer nobody carried Recon's notes into the shared context, so the engine
@@ -166,9 +190,14 @@ function planReport() {
   return { slices: plan.slices, groups: groups.length, largest_group: biggestGroup, uncovered: plan.uncovered || [], notes: plan.notes || [],
     source: SLICES_IN ? 'orchestrator' : PLAN_SLICES ? 'plan' : 'slicer' }
 }
+const builtAt = plan.slices.map((x) => levelOf(x.risk))
 log(plan.slices.length + ' slice(s) -> ' + groups.length + ' conflict-free group(s) (largest holds ' +
-  biggestGroup + '), up to ' + WAVE + ' group(s) at a time; written by ' +
-  [...new Set(plan.slices.map(coderFor))].map((m) => m + ' x' + plan.slices.filter((x) => coderFor(x) === m).length).join(', '))
+  biggestGroup + '), up to ' + WAVE + ' group(s) at a time; levels: ' +
+  LEVELS.filter((l) => builtAt.includes(l)).map((l) => {
+    const set = settingFor('implement', l)
+    return l + ' x' + builtAt.filter((x) => x === l).length + ' (' + set.model + '/' + set.effort + ')'
+  }).join(', '))
+for (const x of plan.slices.filter((y) => y.raised_because)) log(x.id + ': raised from ' + x.rated + ' to ' + x.risk + ' — ' + x.raised_because)
 if (groups.length === 1 && plan.slices.length > 2) {
   log('WARNING: all ' + plan.slices.length + ' slices merged into ONE group — their declared files overlap ' +
     'transitively, so nothing can run concurrently. Each slice still gets its own agent; this run ' +
@@ -178,38 +207,32 @@ if (groups.length === 1 && plan.slices.length > 2) {
 // ---------------------------------------------------------------------------
 // The cost gate — what the rest of the run would cost at API list prices.
 // ---------------------------------------------------------------------------
-const spentCounts = {
-  probe: PROBE_MODELS ? PRIMARY_MODELS.length : 0,
-  recon: 1,
-  spec: documents.spec ? 1 : 0,
-  doc_review: documents.spec_reviews.filter((r) => r.review).length +
-    [...documents.spec_reviews, ...documents.plan_reviews].filter((r) => r.edit).length,   // an editor lane is priced like a review
-  plan_doc: documents.plan && FROM !== 'plan' ? 1 : 0,
-  plan_review: documents.plan_reviews.filter((r) => r.review).length,
-  answers: (answersFor('spec').length ? 1 : 0) + (answersFor('plan').length ? 1 : 0),
-  plan_index: planReindexed ? 1 : 0,
-  slice: SLICES_IN || PLAN_SLICES ? 0 : 1,
-}
 const nSlices = plan.slices.length
+// Who reviews the diff: decided here, before the gate, so the estimate prices it.
+const REVIEW_LENSES = LENSES_PIN || (AUTO ? lensesFor(FROM, stakes.level, builtAt) : FROM === 'slices' ? 1 : 2)
+const HUNT_KEY = huntKey(builtAt)
+for (const [job, key] of [...LEVELS.filter((l) => builtAt.includes(l)).map((l) => ['implement', l]), ['patch', 'normal'], ['trace'], ['hunt', HUNT_KEY]]) {
+  const noFable = await fableLost(job, key)
+  if (noFable) return noFable
+}
 // Measured over 107 reviewed runs: 0.66 blocking findings per slice where nobody had
 // written a design, 0.10 to 0.30 where somebody had. Two at least, because the second
 // first-review lens is new and exists to find more.
 const perSlice = PATCH_SEVERITY === 'critical' ? 0.1 : (FROM === 'slices' ? 0.66 : 0.3) * (PATCH_SEVERITY === 'minor' ? 2 : 1)
 const patchedPerRound = Math.min(MAX_PATCH_PER_ROUND, Math.max(2, Math.round(nSlices * perSlice)))
-const nRoutine = plan.slices.filter((x) => x.risk === 'routine').length
-const aheadCounts = {
-  implement_hard: nSlices - nRoutine,
-  implement_routine: nRoutine,
-  review: REVIEW_LENSES + MAX_ROUNDS,
-  patch: MAX_ROUNDS * patchedPerRound,
-}
-const est = estimateRun(PROFILE, PRICES, spentCounts, aheadCounts)
+const aheadLanes = [
+  ...builtAt.map((l) => ({ row: 'implement', name: 'implement_' + l, ...settingFor('implement', l), size: LEVEL_SIZE[l] })),
+  ...(REVIEW_LENSES === 2 ? [{ row: 'review', ...settingFor('trace') }] : []),
+  { row: 'review', ...settingFor('hunt', HUNT_KEY), n: 1 + MAX_ROUNDS },
+  { row: 'patch', ...settingFor('patch', builtAt.includes('critical') ? 'critical' : 'normal'), n: MAX_ROUNDS * patchedPerRound },
+]
+const est = estimateRun(PROFILE, PRICES, spentLanes, aheadLanes)
 const estimate = {
   currency: 'USD',
   basis: 'Anthropic first-party API list prices (a non-subscription licence), read 2026-12-22; per-agent token profile measured over 117 runs, 2026-11-20..12-22. Subscription users are not billed per token: this is the size of the run at list prices.',
   prices_per_mtok: PRICES,
   slices: nSlices,
-  hard_slices: nSlices - nRoutine,
+  slices_by_level: Object.fromEntries(LEVELS.filter((l) => builtAt.includes(l)).map((l) => [l, builtAt.filter((x) => x === l).length])),
   patch_rounds: MAX_ROUNDS,
   expected_patched_findings_per_round: patchedPerRound,
   spent_so_far_usd: est.spent_usd,
@@ -220,7 +243,7 @@ const estimate = {
   of_which_from_unmeasured_assumptions_usd: est.assumed_usd,
   output_tokens_actually_spent_this_turn: budget.spent(),
   breakdown: est.lines,
-  note: 'The low/high band is a fixed 0.6x-1.6x of the expected figure: over 79 planned runs the middle 80% of actual costs lay between 0.63x and 1.45x of what per-lane averages predict. Rows marked measured:false are lanes whose job changed in v2.0.0. A fallback lane is not in the figure; models.fallbacks.used in the final result says if one ran.',
+  note: 'The low/high band is a fixed 0.6x-1.6x of the expected figure: over 79 planned runs the middle 80% of actual costs lay between 0.63x and 1.45x of what per-lane averages predict. Rows marked measured:false run on a model or at an effort no past run used, or do a job that changed in v2.0.0. A fallback lane and a slice handed back to a stronger agent (2% of past slices ended unfinished) are not in the figure; the final result names both.',
 }
 log('COST ESTIMATE at API list prices: ~$' + est.spent_usd + ' spent so far, ~$' + est.ahead_usd +
   ' ahead ($' + estimate.ahead_low_usd + '–$' + estimate.ahead_high_usd + ') for ' + nSlices + ' slice(s), ' +
@@ -238,6 +261,9 @@ if (!APPROVE_ESTIMATE && !withinCeiling) {
       'proceed. On yes, relaunch this workflow with the SAME script and resumeFromRunId, and args identical plus ' +
       'approveEstimate:true (or maxUsd:<their ceiling>). Every agent before this gate replays from cache. On no, stop: the ' +
       'documents are ' + (TRACK_DOCS ? 'committed on the branch' : 'in .verified-build/, outside git (copy them before the checkout goes)') + ' and nothing has been implemented.',
+    // What was decided and why, for the user to see before the build: any of it can be pinned
+    // on the relaunch. coder, codeJudge and reviewLenses replay everything up to here.
+    auto: autoReport(plan.slices),
     plan: planReport(),
     documents: documentsReport(),
     recon: recon,

@@ -42,6 +42,11 @@ if (reviewMissing) notOk.push('the adversarial review returned nothing after its
 if (halfReviewed) notOk.push('half of the first review is missing (' + halfReviewed + ') and no full re-review followed it')
 if (neverRan.length) notOk.push(neverRan.length + ' slice(s) never ran: ' + neverRan.join(', '))
 if (notImplemented.length) notOk.push(notImplemented.length + ' slice(s) not implemented (no implementer result): ' + notImplemented.join(', '))
+// The author says a slice is not finished and the review found nothing about it: one of the
+// two is wrong, and no patch round has looked. With a finding on it, the round did.
+const unfinished = built.filter((b) => b.impl && (((b.impl.slice_results || [])[0]) || {}).status !== 'done' &&
+  !((firstReview && firstReview.findings) || []).some((f) => slicesOfFinding(f, plan.slices).some((s) => s.id === b.slice.id))).map((b) => b.slice.id)
+if (unfinished.length) notOk.push(unfinished.length + ' slice(s) not finished by their own report, and no review finding says what is missing: ' + unfinished.join(', '))
 if (plan.uncovered && plan.uncovered.length) notOk.push('scope left uncovered: ' + plan.uncovered.join(' | '))
 if (violations.length) notOk.push(violations.length + ' undeclared file(s) touched inside another group\'s footprint: ' + violations.map((v) => v.slice + ' -> ' + v.file).join(', '))
 if (uncommittedAtReview) notOk.push('uncommitted changes in the tree at review time (not in the reviewed diff): ' + uncommittedAtReview.slice(0, 300))
@@ -49,9 +54,14 @@ if (review && review.diff_reviewed !== true) notOk.push('the final review did no
 if (review && HAS_CHECKS && review.executed !== true) notOk.push('the final review did not run the check command (executed:false): nothing independent executed the suite')
 if (review && openFindings.length) notOk.push('the final review is not clean: ' + openFindings.length + ' finding(s) open')
 if (notOk.length) log('NOT OK — ' + notOk.join('; '))
-const metrics = runMetrics(plan.slices, firstReview, review, rounds)
+const metrics = runMetrics(plan.slices, firstReview, review, rounds, escalations)
 log('metrics: ' + metrics.first_review_blocking + ' blocking finding(s) at the first review over ' + metrics.slices + ' slice(s) (' + metrics.first_review_blocking_per_slice +
   ' each)' + (metrics.after_patch_blocking === null ? '' : '; after patching ' + metrics.after_patch_blocking + ', of which ' + metrics.after_patch_new + ' new'))
+
+function ranOn(label) {
+  const t = laneTimings.find((x) => (label instanceof RegExp ? label.test(x.label) : x.label === label))
+  return t ? t.model : null
+}
 
 return {
   ok: notOk.length === 0,
@@ -80,14 +90,15 @@ return {
   // adversarial review and fold-in of them, and — first thing to report — every decision a
   // writer took because there was no owner to ask.
   documents: { ...documentsReport(), doc_rounds: DOC_ROUNDS, pause_for_owner: PAUSE_FOR_OWNER },
+  // Every choice auto made, with who rated what and why, and every lane's model and effort.
+  auto: autoReport(plan.slices),
   models: {
-    // What actually ran, not what the engine pins by default: docWriter / docJudge move
-    // the first four of these, and a result that named the default would misreport which
-    // model reviewed the spec.
-    spec: DOC_WRITER, plan: DOC_WRITER, doc_review: DOC_JUDGE, owner_answers: DOC_JUDGE,
-    implement: CODER, implement_by_slice: Object.fromEntries(plan.slices.map((x) => [x.id, coderFor(x)])), patch: PATCHER,
-    review: CODE_JUDGE, review_lenses: REVIEW_LENSES, slice: SLICES_IN ? 'orchestrator' : PLAN_SLICES ? 'plan' : JUDGE, recon: LIGHT, probed: PRIMARY_MODELS,
-    plan_style: PLAN_STYLE, agent_type: AGENT_TYPE || null, effort: EFFORT, max_concurrent: WAVE,
+    // The model each lane's answer came from, or null when it did not run in this start mode.
+    spec: ranOn('spec'), plan: ranOn('plan-doc'), doc_review: ranOn(/^(spec|plan)-review:/), owner_answers: ranOn(/-answers$/),
+    implement: CODER, implement_by_slice: Object.fromEntries(built.map((b) => [b.slice.id, ranOn('impl:' + b.slice.id + (b.earlier ? ':up' : ''))])), patch: ranOn(/^patch:/),
+    review: ranOn('adversary:r0'), review_lenses: REVIEW_LENSES, slice: SLICES_IN ? 'orchestrator' : PLAN_SLICES ? 'plan' : ranOn('slice'), recon: LIGHT,
+    probed: PROBE_MODELS ? [...new Set(spentLanes.filter((l) => l.row === 'probe').map((l) => l.model))] : [],
+    plan_style: PLAN_STYLE, agent_type: AGENT_TYPE || null, effort: EFFORT_PIN || (AUTO ? 'auto' : 'high'), max_concurrent: WAVE,
     // Lanes whose primary model returned nothing and were re-run once on the other
     // tier. A verdict from a fallback lane is still a verdict, but say which model gave it.
     fallbacks: { enabled: FALLBACK, coder: CODER_FALLBACK, judge: JUDGE_FALLBACK, used: fallbacksUsed },

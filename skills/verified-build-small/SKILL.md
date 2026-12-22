@@ -1,13 +1,14 @@
 ---
 name: verified-build-small
-description: Run a small verified build from slices you have already designed. The orchestrator writes the slices — no idea interview, no spec, no plan, no slicer; one fresh agent implements each slice (Opus for hard ones, Sonnet for the ones you mark routine), Opus adversarially reviews the whole diff and re-runs the repo's check command, one patch round closes critical and major findings, and Opus re-reviews. Same engine as /verified-build, a fourth start mode (`from:'slices'`). Use when you already know exactly what to change and can name the files and the observable end state — "/verified-build-small", "small verified build", "I know exactly what to change, build it and have it reviewed", "implement these N changes with review, skip the spec", a bugfix or feature whose blast radius you can state in one sentence, one to about six file-disjoint slices. Not for a one-line fix, and not for a task whose design is still the risk — use /verified-build for that.
+description: Run a small verified build from slices you have already designed. The orchestrator writes the slices — no idea interview, no spec, no plan, no slicer; one fresh agent implements each slice on a model and effort that fit the level you give it, a reviewer attacks the whole diff and re-runs the repo's check command, one patch round closes critical and major findings, and a last review reads it all again. Same engine as /verified-build, a fourth start mode (`from:'slices'`). Use when you already know exactly what to change and can name the files and the observable end state — "/verified-build-small", "small verified build", "I know exactly what to change, build it and have it reviewed", "implement these N changes with review, skip the spec", a bugfix or feature whose blast radius you can state in one sentence, one to about six file-disjoint slices. Not for a one-line fix, and not for a task whose design is still the risk — use /verified-build for that.
+effort: xhigh
 ---
 
 # /verified-build-small — you write the slices, then it builds and attacks them
 
-One fresh agent implements each slice you wrote: Opus, or Sonnet for a slice you mark
-`risk:'routine'`. Opus attacks the whole diff, traces everything `task` asks for and re-runs
-the repo's check. One patch round fixes what matters. Opus re-attacks. No
+One fresh agent implements each slice you wrote, on the model and effort its level calls for.
+A reviewer attacks the whole diff, traces everything `task` asks for and re-runs
+the repo's check. One patch round fixes what matters. A last review reads it all again. No
 spec is written, no plan is written, no document review runs, and nobody pauses to ask
 you owner questions — there is no idea to interview, because you already turned the
 idea into slices before you launched.
@@ -64,10 +65,11 @@ Recon abort.
 
 **The engine probes the models it will use, `sonnet` and `opus`**, with one trivial call
 each before Recon, so a model this account cannot use is a `stage:'probe'` result for
-cents, not fifteen agents deep. Fallback tiers are never probed. `docWriter` /
-`docJudge` add a third probe if you move them, so leave them unset here: no document
-lane runs in this mode, and a probe of a tier this account lacks stops the run for
-nothing. `probeModels:false` skips it.
+cents, not fifteen agents deep. `fable` is probed just before the cost gate, and only when the
+stakes are high or a pin names it; if it fails, relaunch as `error` says (same script,
+`resumeFromRunId`, plus `maxModel:'opus'`) and tell the user in one line. Leave `docWriter` and
+`docJudge` unset here: no document lane runs in this mode, so they could only add a probe that
+stops the run for nothing. `probeModels:false` skips every probe.
 
 **The lanes run as the agent type `verified-build-worker`**, which `install.sh` puts in the
 profile's `agents/` folder. Look for it in the agent types this session lists. If it is not
@@ -81,9 +83,10 @@ three times the starting context); without either, the run stops at the probe.
    (`EnterWorktree`, or `git worktree add`) and launch from inside it — agents inherit
    the guard, and a run launched from the wrong directory fails deep, not at the start.
 2. **Orchestrate from Opus.** This session does the one piece of thinking the engine
-   cannot do for you: writing the slices and reading the result honestly. If this
-   session is on Fable, switch (`/model opus`) or say plainly you are launching from
-   Fable: it buys nothing here, since every lane still runs on the model the engine pins.
+   cannot do for you: writing the slices, rating them, and reading the result honestly. That is
+   why this skill asks for `xhigh` for the turn it runs in. The engine sets the model and the
+   effort of every lane itself; this session's never reach them. If the session is on Fable,
+   switch (`/model opus`) or say plainly that the lanes do not run on it.
 
 **The gate is the repo's fast check, never its slow full one.** Every implementer and patcher
 runs `testCmd` before it reports, and both reviews run it, so a 30-minute suite passed as
@@ -98,10 +101,25 @@ This is the part the full skill does with a spec, a plan, and two rounds of Opus
 review. You are doing it instead, in this session, before you launch — so do it with
 the same rigor.
 
-- **Mark the routine ones.** `risk:'routine'` puts a slice on Sonnet at half the price. Use
-  it for work a competent engineer would get right from the text alone: mechanical edits,
-  configuration, copy, one more case of an existing pattern. Leave `risk` out, or say
-  `'hard'`, for everything else.
+- **Rate every slice.** `risk` is how likely a capable engineer is to get it wrong at the first
+  try, even with care, and it decides who writes it:
+
+  | `risk` | the slice is | written by |
+  |---|---|---|
+  | `'routine'` | mechanical: the text says exactly what to type | Sonnet, medium |
+  | `'standard'` | ordinary feature work with a clear description | Opus, medium |
+  | `'hard'` (also when you leave it out) | interacting rules, states or orderings, hidden edge cases, behaviour that must not change | Opus, high |
+  | `'critical'` | adversarial or unbounded input, concurrency, a security boundary, data that cannot be repaired | Opus, xhigh, and a second first reviewer |
+
+  Judge the work, not its size; in doubt between two, the higher. Put what makes it so in
+  `risk_why`: the reviewers are told to look there first. Nobody checks your rating in this mode,
+  and slices without a design behind them went wrong more at every level (0.23 blocking findings
+  each at standard, 0.57 at hard, 0.96 at critical), so do not rate low to save. A slice its agent
+  finds harder than its level is handed back once, to a stronger one.
+- **Say what is at stake** when you know: `stakes:'high'` when a mistake that ships could lose or
+  leak data, money or access, break an interface outsiders use, or not be undone; `'low'` when
+  nobody outside the team would notice. High puts the review of the diff on Fable and adds the
+  second reviewer. Leave it out and Recon rates it.
 - **Number what `task` asks for** when it asks for more than two or three things (R1, R2, …).
   The reviewer traces each one to code, a caller and a test, and `first_review.coverage`
   gives you the table.
@@ -147,8 +165,8 @@ the same rigor.
   can: you already hold the context the slicer would otherwise have to re-read cold.
 
 A malformed slice is refused before anything runs: a missing field, a duplicate `id`,
-a non-array `files`, a `risk` other than `hard` / `routine`, or more than `maxSlices` slices throws an argument error naming
-the slice, and nothing is spent.
+a non-array `files`, a `risk` that is not one of the four levels, or more than `maxSlices`
+slices throws an argument error naming the slice, and nothing is spent.
 
 ## The call
 
@@ -159,7 +177,7 @@ Workflow({
     from: 'slices',
     task: '<the whole ask: what, what must not change, what done looks like>',
     slices: [
-      { id: 's1', title: '…', prompt: '…', files: ['src/a.py', 'tests/test_a.py'], done_when: '…' },
+      { id: 's1', title: '…', prompt: '…', files: ['src/a.py', 'tests/test_a.py'], done_when: '…', risk: 'critical', risk_why: '<what is easy to get wrong>' },
       { id: 's2', title: '…', prompt: '…', files: ['src/b.py'], done_when: '…', risk: 'routine' },
     ],
     sharedContext: '<what every implementer needs: layout, conventions, what not to touch>',
@@ -173,7 +191,7 @@ Workflow({
 |---|---|---|
 | `from` | — | required for this skill; must be `'slices'` |
 | `task` | — | required; the whole ask in prose — the bar the adversary holds the work to |
-| `slices` | — | optional `[{id, title, prompt, files, done_when, risk?}]`; omit it to let the Opus slicer cut `task` instead |
+| `slices` | — | optional `[{id, title, prompt, files, done_when, risk?, risk_why?}]`; omit it to let the Opus slicer cut `task` instead |
 | `sharedContext` | — | optional; everything every implementer must know (patchers get only the brief, as in every mode). The engine appends Recon's check command, layout notes and conventions to it itself; when the slicer runs, yours goes ahead of the slicer's |
 | `taskSummary` | — | optional, at most ~250 words; the brief implementers and patchers get instead of the full `task`. Omit it and they get the full `task` |
 | `testCmd` | discovered by Recon | exact command every lane runs; overrides discovery, and Recon's "nothing executable" |
@@ -183,10 +201,13 @@ Workflow({
 | `patchSeverity` | `major` | only findings at or above this severity are auto-patched (`critical` \| `major` \| `minor`); the rest come back in `open_findings` and `patch_rounds[].handed_off` |
 | `maxSlices` | `15` | max slices allowed, whether you wrote them or the slicer cut them (capped at 20) |
 | `wave` | `15` | max agents live at once while implementing and patching (capped at 16, and by the runtime's own `min(16, cpus-2)`) |
-| `coder` | `auto` | who writes the code: `auto` = Opus for hard and unmarked slices, Sonnet for routine ones, Opus for patches; `sonnet` \| `opus` \| `fable` = that model for all of it |
-| `codeJudge` | `opus` | model for every review of the diff |
-| `reviewLenses` | `1` in this mode | `2` = a second first reviewer who only traces the requirements (about USD 2.60 more); worth it when `task` asks for many separate things |
-| `effort` | `high` | reasoning effort for every agent |
+| `stakes` | rated by Recon | what a mistake that ships would cost: `low` \| `normal` \| `high`. Given, it is final |
+| `auto` | `true` | `false` = Sonnet for routine slices, Opus for all else, everything at `high`, as in v2.0.0 |
+| `maxModel` | `fable` | the strongest model the run may pick by itself; `opus` = never Fable unless a pin names it |
+| `coder` | `auto` | who writes the code: `auto` = by each slice's level; `sonnet` \| `opus` \| `fable` = that model for every slice and patch, the effort still by level |
+| `codeJudge` | `auto` | model for every review of the diff: `auto` = Opus, or Fable for the defect hunt when the stakes are high |
+| `reviewLenses` | `1`; `2` with a critical slice or high stakes | `2` = a second first reviewer who only traces the requirements (about USD 2.60 more); worth it when `task` asks for many separate things |
+| `effort` | `auto` | `low` \| `medium` \| `high` \| `xhigh` \| `max` = that effort for every agent; `auto` = each lane's own |
 | `agentType` | `verified-build-worker` | the agent type of every lane; `''` = the default workflow agent |
 | `allowDirty` | `false` | run despite a dirty tree — only when those changes are genuinely part of the task |
 | `allowTrunk` | `false` | run on the shared trunk. Almost always the wrong answer; branch instead |
@@ -203,16 +224,17 @@ default adds that model to the probe (see Pre-flight), so leave them unset.
 
 ## The cost
 
-Per lane at list prices, from the engine's own profile: probes and recon ~USD 0.60; an
-implementer ~1.90 on Opus, ~0.95 on Sonnet; each review of the diff ~2.60 (there are two, the
-first review and the re-review); a patched finding ~0.90 (the estimate assumes 0.66 per
+Per lane at list prices, from the engine's own profile: probes and recon ~USD 0.50; an
+implementer ~0.40 routine, ~1.00 standard, ~1.80 hard, ~3.50 critical; each review of the diff
+~2.60 on Opus and ~4.20 on Fable (there are two, the first review and the re-review, and a
+third with a second first reviewer); a patched finding ~0.90 (the estimate assumes 0.66 per
 slice, two at least); the slicer, when it runs because you omitted `slices`, ~1.
 
-| slices | all hard | all routine |
-|---|---|---|
-| one | USD 9 | USD 9 |
-| three | USD 13 | USD 10 |
-| five | USD 18 | USD 13 |
+| slices | all routine | all standard | all hard | all critical | all hard, stakes high |
+|---|---|---|---|---|---|
+| one | USD 8 | USD 9 | USD 9 | USD 15 | USD 15 |
+| three | 9 | 10 | 13 | 22 | 19 |
+| five | 10 | 13 | 17 | 31 | 23 |
 
 This skill passes `maxUsd:30` by default: a run whose expected total is at or under
 that proceeds without pausing, and you should state the expected figure in your
@@ -249,7 +271,7 @@ inside another slice's footprint, and nothing was uncommitted at review time.
 Otherwise `ok:false` with **`not_ok`** naming the reasons.
 
 The early stops: `stage:'probe'` (a model or the worker agent type unusable from this
-session, nothing ran; `error` says which); `stage:'recon'` (dirty tree, trunk, not a repo, git missing — report the reason,
+session; `error` says which. Nothing was built, and a late Fable probe is relaunched as it says); `stage:'recon'` (dirty tree, trunk, not a repo, git missing — report the reason,
 not a failed build); `stage:'plan'` (only possible when `slices` was omitted: the
 Opus slicer returned none); `stage:'implement'` / `'review'` with an `error` naming
 the token budget (the turn's ceiling was nearly spent; `lane_errors` and whatever ran
@@ -279,7 +301,10 @@ Otherwise, report in this order:
    to know, not the engine's to flag.
 7. **`patch_rounds[].handed_off`** / **`deferred`** / **`disputed`** — same meaning as
    the full skill.
-8. **`metrics`** — blocking findings at the first review, per slice, in one line against the
+8. **`auto`** — the stakes and who rated them, and any slice in `auto.slices` with
+   `handed_back`: a line, and what it says about your rating. `metrics.by_level` has the
+   findings per level.
+   **`metrics`** — blocking findings at the first review, per slice, in one line against the
    measured 0.66 for this mode; and **`models.fallbacks.used`** — say which verdicts came
    from a fallback model.
 9. **`diff_command`** — give the user this last, after you have closed the leftovers,
@@ -313,11 +338,17 @@ actually close the rest. Before you write the report, work through every entry i
    evidence), or left open (with why — which should be rare, and never "it was only
    minor").
 
+**When the list is long or contested, get help.** With more than five entries, or a disputed or
+critical one you cannot settle by reading, and this session below `xhigh` (this skill's level
+holds only for the turn that launched the run): give those entries to one `general-purpose` agent
+with `model:'opus'` and `effort:'xhigh'`, their full text, the diff command, the whole ask, and
+rules 1 to 3. Read its diff yourself before you report it.
+
 ## Why these models
 
-Opus where a mistake is dear: hard slices, patches, and both reviews. Sonnet, at half the
-price on every meter, for the slices you mark routine and for Recon. Fable runs only as a
-fallback tier, unless you ask for it with `codeJudge:'fable'`. There are no document lanes
-here, so nothing corresponds to `docModels:better`. `effort` scales output tokens, the
-dearest meter on every lane, so raise it only when correctness matters more than cost. The
-full skill's "Tuned from 117 runs" has the measurements behind all of this.
+Sonnet at half the price where the text says what to type, and for Recon. Opus for everything
+that takes judgement, with the effort rising with the level: more effort is what helps where
+something would otherwise be skipped. Fable where the stakes are high, for a critical slice its
+first agent handed back, and as the fallback tier. There are no document lanes here, so nothing
+corresponds to `docModels:better`. The full skill's "It chooses its own models and effort" has
+the tables, and its "Tuned from 117 runs" the measurements behind them and what they do not prove.

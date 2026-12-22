@@ -142,8 +142,8 @@ function sliceArgErrors(raw, max) {
     if (!Array.isArray(s.files) || s.files.some((f) => typeof f !== 'string' || !f.trim())) {
       out.push(at + (id ? ' (' + id + ')' : '') + ' needs files: an array of repo-relative path strings (empty is allowed and means an unknown footprint)')
     }
-    if (s.risk != null && s.risk !== 'hard' && s.risk !== 'routine') {
-      out.push(at + (id ? ' (' + id + ')' : '') + ' has risk ' + JSON.stringify(s.risk) + ': only "hard" or "routine" (leave it out and the slice counts as hard)')
+    if (s.risk != null && !LEVELS.includes(s.risk)) {
+      out.push(at + (id ? ' (' + id + ')' : '') + ' has risk ' + JSON.stringify(s.risk) + ': only ' + LEVELS.map((l) => '"' + l + '"').join(', ') + ' (leave it out and the slice counts as hard)')
     }
   })
   return out
@@ -163,7 +163,9 @@ function requirementGaps(requirements, tasks) {
 
 // One task is one slice, so the engine makes the slices itself: the slicer lane was an
 // agent paid to copy the plan's own task list. The prompt is a pointer, never a paste.
-function slicesFromPlan(doc, planPath, specPath) {
+// `levels`: { <task number>: taskLevel(...) } after the plan's review; without an entry the
+// task's own rating stands.
+function slicesFromPlan(doc, planPath, specPath, levels) {
   const constraints = doc.global_constraints_lines ? ' (lines ' + doc.global_constraints_lines + ')' : ''
   return (doc.tasks || []).map((t) => ({
     id: 't' + t.n,
@@ -176,7 +178,9 @@ function slicesFromPlan(doc, planPath, specPath) {
         : ''),
     files: (t.files || []).map(String),
     done_when: String(t.done_when || '').trim() || 'every Behaviour line of the task has a passing test and the check passes',
-    risk: t.risk === 'routine' ? 'routine' : 'hard',
+    risk: levelOf(((levels || {})[t.n] || {}).level || t.risk),
+    risk_why: String(t.risk_why || '').trim(),
+    ...((levels || {})[t.n] && levels[t.n].raised_because ? { rated: levels[t.n].rated, raised_because: levels[t.n].raised_because } : {}),
     covers: (t.covers || []).map(String),
   }))
 }
@@ -270,18 +274,53 @@ function chunk(list, size) {
   return out
 }
 
+// Which slices a finding is about: the ones that deliver the requirement it names, else the
+// ones that declared its file. Empty when nothing matches (a file no slice declared).
+function slicesOfFinding(f, slices) {
+  const key = (x) => String(x == null ? '' : x).trim().toLowerCase()
+  const byRequirement = f.requirement ? (slices || []).filter((s) => (s.covers || []).some((c) => key(c) === key(f.requirement))) : []
+  if (byRequirement.length) return byRequirement
+  const files = f.file ? [f.file] : f.files || []
+  return (slices || []).filter((s) => (s.files || []).some((d) => files.some((x) => pathsOverlap(normPath(x), normPath(d)))))
+}
+
+// Is critical code involved? Asked of the requirement AND of the file, because a finding can
+// name a routine slice's requirement and sit in a critical slice's file.
+function touchesCritical(f, slices) {
+  return [...slicesOfFinding(f, slices), ...slicesOfFinding({ ...f, requirement: '' }, slices)].some((s) => levelOf(s.risk) === 'critical')
+}
+
+// Findings, hand-backs and slices per level: what says whether a level is set right. A
+// finding that fits several slices is shared out between them.
+function metricsByLevel(slices, findings, escalations) {
+  const out = {}
+  for (const s of slices || []) {
+    const l = out[levelOf(s.risk)] = out[levelOf(s.risk)] || { slices: 0, blocking: 0, handed_back: 0 }
+    l.slices++
+    if ((escalations || []).some((e) => e.slice === s.id)) l.handed_back++
+  }
+  let unmatched = 0
+  for (const f of findings || []) {
+    const hit = slicesOfFinding(f, slices)
+    if (!hit.length) unmatched++
+    for (const s of hit) out[levelOf(s.risk)].blocking += 1 / hit.length
+  }
+  for (const l of Object.values(out)) l.blocking = +l.blocking.toFixed(2)
+  return { levels: out, blocking_without_a_slice: unmatched }
+}
+
 // The figures the next tuning argument needs, from the run's own record: how many
 // blocking (critical or major) findings the first review raised per slice, and what a
 // patch round left behind. `after_patch_new` is what the re-review raised that no earlier
 // finding covers: caused by a patch, or missed the first time.
-function runMetrics(slices, firstReview, finalReview, rounds) {
+function runMetrics(slices, firstReview, finalReview, rounds, escalations) {
   const blocking = (rev) => ((rev && rev.findings) || []).filter((f) => f.severity === 'critical' || f.severity === 'major')
   const first = blocking(firstReview)
   const last = (rounds || []).length ? blocking(finalReview) : []
   const n = (slices || []).length
   return {
     slices: n,
-    hard_slices: (slices || []).filter((s) => s.risk !== 'routine').length,
+    by_level: metricsByLevel(slices, first, escalations),
     first_review_blocking: first.length,
     first_review_blocking_per_slice: n ? +(first.length / n).toFixed(2) : null,
     requirement_gaps: ((firstReview && firstReview.coverage) || []).filter((c) => c.status === 'partial' || c.status === 'missing').length,
@@ -415,6 +454,13 @@ function namespaced(stage, qs) {
   return out
 }
 
+// A commit (or sha256) other than the one before it; short and long forms of one are the same.
+function changedSha(sha, prior) {
+  const s = String(sha || '').trim()
+  const p = String(prior || '').trim()
+  return Boolean(s) && !(p && (s.startsWith(p) || p.startsWith(s)))
+}
+
 // A finding is folded in when the document changed, not when a reviewer says so. Every
 // finding leaves at least a row in the fold-in record, so a review with findings must
 // report a NEW commit (not the writer's, not the previous round's) whose `git show --stat`
@@ -426,7 +472,7 @@ function docEditUnproven(findingCount, sha, stat, docPath, priorSha, tracked) {
   const s = String(sha || '').trim()
   const p = String(priorSha || '').trim()
   if (!s) return tracked === false ? 'reported no sha256 of the document' : 'reported no commit'
-  if (p && (s.startsWith(p) || p.startsWith(s))) {
+  if (!changedSha(s, p)) {
     return tracked === false ? 'reported the document\'s previous sha256 (' + s.slice(0, 8) + '): the file did not change'
       : 'reported the previous commit on the document (' + s.slice(0, 8) + '), not a new one'
   }

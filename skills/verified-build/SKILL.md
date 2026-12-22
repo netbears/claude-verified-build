@@ -1,6 +1,6 @@
 ---
 name: verified-build
-description: Run a multi-agent build from an idea, a spec or a plan. From an idea, Opus writes the spec, a second Opus attacks it and folds its findings in, then the same for a plan that is a contract (numbered requirements, interfaces, behaviours, tests; no code); then one fresh agent per task writes the code in parallel (Opus for hard tasks, Sonnet for routine ones), two Opus reviewers attack the combined diff at once (one traces every requirement to code and a test, one hunts defects and re-runs the repo's check), and one patch round closes the critical and major findings (the rest come back to you). Works on any git repo in any language or ecosystem — application code, Terraform/OpenTofu, Helm, shell, SQL. Invoke it with docModels:better — or when the user asks for stronger, better or more expensive models on the spec and the plan — to put both document reviewers on Fable. Use when the user asks to build, refactor, migrate or fix something non-trivial with verification — "build X with the workflow", "/verified-build", "run the verified build", "implement this and have it reviewed properly", "turn this idea into a spec, a plan and a build". Not for one-line fixes.
+description: Run a multi-agent build from an idea, a spec or a plan. From an idea, Opus writes the spec, a second Opus attacks it and folds its findings in, then the same for a plan that is a contract (numbered requirements, interfaces, behaviours, tests; no code); then one fresh agent per task writes the code in parallel, two reviewers attack the combined diff at once (one traces every requirement to code and a test, one hunts defects and re-runs the repo's check), and one patch round closes the critical and major findings (the rest come back to you). The run chooses its own models and effort: its agents rate how hard each task is and what a mistake would cost, and the engine picks Sonnet, Opus or Fable and the effort for every lane from that; any of it can be pinned, and docModels:better puts both document reviewers on Fable whatever the rating. Works on any git repo in any language or ecosystem — application code, Terraform/OpenTofu, Helm, shell, SQL. Use when the user asks to build, refactor, migrate or fix something non-trivial with verification — "build X with the workflow", "/verified-build", "run the verified build", "implement this and have it reviewed properly", "turn this idea into a spec, a plan and a build". Not for one-line fixes.
 ---
 
 # /verified-build — agree what must be true, build it, then attack it
@@ -8,7 +8,8 @@ description: Run a multi-agent build from an idea, a spec or a plan. From an ide
 Opus writes the spec; another Opus attacks it. Opus writes the plan as a contract; another
 Opus attacks it. One fresh agent per task writes the code. Two reviewers attack the whole
 diff at once and one of them re-runs the check. One patch round fixes what matters, and a
-last review reads everything again.
+last review reads everything again. How strong a model each of them gets, and how hard it
+thinks, the run decides itself, task by task.
 Nothing is called done because the model that wrote it said so — and what the last pass
 leaves standing is yours to close by hand, not a second round's.
 
@@ -90,15 +91,21 @@ common file run one after another, each in its own fresh agent: overlap costs wa
 nothing else. A slice that declares **no** files has an unknown footprint, so it runs after
 the others with nothing else live; so does a finding without a file in a patch round.
 
-**Risk decides who writes it.** The plan marks each task `hard` or `routine`: hard goes to
-Opus, routine (mechanical edits, configuration, copy, one more case of an existing pattern)
-to Sonnet. The plan reviewer checks the marking, and anything unmarked counts as hard.
-`coder` puts every slice on one model instead.
+**The level decides who writes it.** The plan rates each task `routine`, `standard`, `hard` or
+`critical`, the plan reviewer checks the rating, and what that review found in a task raises
+it: see "It chooses its own models and effort". Anything unrated counts as hard.
+
+**A slice that turns out harder than its level goes up once.** Its agent commits only what is
+right, reports `blocked_by: 'too_hard'` with what it learned, and one fresh, stronger agent
+(at least at `hard`; Fable above `critical`) takes it from there (`impl:<id>:up`). A slice that waits for a decision or for something
+outside it is not sent up: a stronger model would only guess better.
 
 **Implementers get a pointer, not the plan**: their task section, the global constraints and
 the spec sections their requirements name, plus the writer's brief (`task_summary`). They
 report `deviations` (where the tree forced something else) and `not_done`. The reviewers
-get the full `task`; it remains the bar.
+get the full `task`; it remains the bar. They also get a list of where to look first: the
+critical slices, the ones handed back or unfinished, and the place each author said it was
+least sure of.
 
 **The first review is two agents at once**, because "is everything that was asked for
 there?" and "what breaks?" pull one agent apart. `requirements:r0` traces every requirement
@@ -163,13 +170,19 @@ reach for the override just to get moving. All three are free to check yourself 
 (`git status --porcelain`, `git branch --show-current`).
 
 **The engine also checks, for cents, that what it needs is usable from this session**: one
-trivial call per model it will use (`sonnet` and `opus`, plus any a knob names). A result
-with `ok:false, stage:'probe'` names the model and says where to look; report that and stop.
-Any answer counts, `ok:false` included: the model answered. `probeModels:false` skips it.
+trivial call per model it is sure to use (`sonnet`, `opus`, and what `docWriter` or `docJudge`
+name). A result with `ok:false, stage:'probe'` names the model and says where to look; report
+that and stop. Any answer counts, `ok:false` included: the model answered.
+
+`fable` is probed later, and only when the stakes turn out high or a pin puts it on the code.
+When that probe fails, the run also returns `stage:'probe'`, but do not stop there: relaunch
+the way `error` says (same script, `resumeFromRunId`, plus `maxModel:'opus'`). Everything so far
+replays, and Opus does those lanes at xhigh. Tell the user in one line. `probeModels:false`
+skips every probe.
 
 **The lanes run as the agent type `verified-build-worker`**, which `install.sh` puts in the
 profile's `agents/` folder. It has only the tools the lanes use, so each agent starts with
-about a third of the default agent's context. Look for it in the agent types this session
+about half of the default agent's context (a third where the repo has no instructions of its own). Look for it in the agent types this session
 lists. If it is not there (a session started before the install, or an install of an older
 version), restart the session, or pass `agentType:''` to use the default agent; without
 either, the run stops at the probe.
@@ -182,11 +195,12 @@ either, the run stops at the probe.
    `git worktree add ../<repo>-<slug> -b <branch>`) and launch from inside it. Agents
    inherit the guard; a workflow launched from the wrong directory fails fifteen agents
    deep, not at the start.
-2. **Orchestrate from Opus.** The workflow script is deterministic — the thinking that
-   matters at this level is *yours*: writing `task`, and reading the result honestly. If
-   this session is on Fable, switch (`/model opus`) or say plainly that you are launching
-   from a Fable session: every lane runs on the model the engine pins, whatever this
-   session is on, so the extra spend buys nothing.
+2. **The thinking at this level is yours**: writing `task`, reading the result honestly,
+   closing what is left. The engine sets the model and the effort of every lane itself, so
+   neither this session's model nor its effort reaches them. Run this session on Opus. Raise
+   it to `/effort xhigh` when you are working the design out with the user before the launch;
+   to launch a run and report on it, it need not be. If the session is on Fable, say plainly
+   that the lanes do not run on it.
 
 **The gate is the repo's fast check, never its slow full one.** Every implementer and patcher
 runs `testCmd` before it reports, and two reviews run it once each, so a 30-minute suite
@@ -207,6 +221,7 @@ Workflow({
   name: 'build-verify-patch',
   args: {
     task:    '<the full task, in as much detail as you would give a good contractor>',
+    stakes:  '<optional; low, normal or high, when the user or this conversation settles it>',
     testCmd: '<optional; the exact fast check, e.g. .venv/bin/python -m unittest discover -s tests>',
   },
 })
@@ -228,11 +243,14 @@ it as **the bar the work must clear**.
 | `docRounds` | `1` | adversarial review-and-fold-in rounds per document the engine writes (0 = write, no review; max 2) |
 | `trackDocs` | Recon decides | `true` = commit the documents; `false` = keep them in `.verified-build/`, outside git |
 | `specDir` / `plansDir` | repo convention, else `docs/specs` / `docs/plans` | where the engine writes its documents |
-| `coder` | `auto` | who writes the code: `auto` = Opus for hard slices, Sonnet for routine ones, Opus for patches; `sonnet` \| `opus` \| `fable` = that model for all of it |
-| `docWriter` | `opus` | model for the spec and plan writers |
-| `docJudge` | `opus` | model for the spec and plan reviewers and the author that records the owner's answers — see "Raising the models" |
-| `codeJudge` | `opus` | model for every review of the diff |
-| `reviewLenses` | `2` | agents in the first review: `2` = requirement trace and defect hunt in parallel; `1` = one agent does both |
+| `stakes` | rated by the agents | what a mistake that ships would cost: `low` \| `normal` \| `high`. Given, it is final; otherwise Recon rates it and a later agent can only raise it |
+| `auto` | `true` | `false` = no ratings: Sonnet for routine slices, Opus for all else, everything at `high`, as in v2.0.0 |
+| `maxModel` | `fable` | the strongest model the run may pick by itself; `opus` = never Fable unless a pin names it (a lane lost to an outage can still fall back to it) |
+| `coder` | `auto` | who writes the code: `auto` = by each slice's level; `sonnet` \| `opus` \| `fable` = that model for every slice and patch, the effort still by level |
+| `docWriter` | `auto` | model for the spec and plan writers |
+| `docJudge` | `auto` | model for the spec and plan reviewers and the author that records the owner's answers; `docModels:better` is `'fable'` |
+| `codeJudge` | `auto` | model for every review of the diff |
+| `reviewLenses` | `2`, or `1` for a small low-stakes run | agents in the first review: `2` = requirement trace and defect hunt in parallel; `1` = one agent does both |
 | `pauseForOwner` | `true` | pause and return the owner questions a lane escalated; `false` = the recommended option stands, no pause |
 | `answers` | — | `[{id, answer}]` for the questions a paused run returned (ids look like `idea:Q1`, `spec:Q1`, `plan:Q1`); pass on the resume, keeping earlier answers; order does not matter |
 | `approveEstimate` | `false` | pass `true` on the resume after the cost gate to start implementing |
@@ -242,7 +260,7 @@ it as **the bar the work must clear**.
 | `patchSeverity` | `major` | only findings at or above this severity are auto-patched (`critical` \| `major` \| `minor`); the rest are handed back |
 | `maxSlices` | `15` | max tasks a plan may have, and slices the slicer may cut (capped at 20) |
 | `wave` | `15` | max agents live at once while implementing and patching (capped at 16, and by the runtime's own `min(16, cpus-2)`) |
-| `effort` | `high` | reasoning effort for every agent |
+| `effort` | `auto` | `low` \| `medium` \| `high` \| `xhigh` \| `max` = that effort for every agent; `auto` = each lane's own |
 | `agentType` | `verified-build-worker` | the agent type of every lane; `''` = the default workflow agent |
 | `probeModels` | `true` | one trivial call per model before Recon; `false` skips it |
 | `allowDirty` | `false` | run despite a dirty tree — only when those changes are genuinely part of the task |
@@ -252,33 +270,66 @@ it as **the bar the work must clear**.
 | `coderFallback` | `opus` | model the Sonnet lanes retry on |
 
 Pass a plain string instead of an object and it is taken as `task`. Do not change a model,
-`planStyle` or `agentType` on a `resumeFromRunId`: they are part of what the cache replays
-on, so the lanes run again instead of replaying free.
+`stakes`, `auto`, `maxModel`, `effort`, `planStyle` or `agentType` on a `resumeFromRunId`: they are
+part of what the cache replays on, so the lanes run again instead of replaying free. Two exceptions:
+at the cost gate `coder`, `codeJudge` and `reviewLenses` are safe, because they only touch what has
+not run yet; and after a failed Fable probe `maxModel:'opus'` is, because no Fable lane has run.
 
-## Raising the models
+## It chooses its own models and effort
 
-**The shorthand.** When the invocation carries `docModels:better` — `/verified-build
-docModels:better <the idea>` — or the user asks in words for stronger models on the spec
-and the plan, pass `docJudge:'fable'` and treat the rest of the invocation as the `task`.
-No token, or `docModels:default`, means the defaults. Never raise a model unasked: it is the
-user's money.
+Nobody has to pick models before a run. The agents that know the work **rate** it; a fixed
+table in the engine turns each rating into a model and an effort. An agent never names a
+model, so the same ratings always give the same run, and a resume replays.
 
-What the engine's own estimate says at list prices, for eight tasks:
+**Each task has a level**: how likely is a capable engineer to get it wrong at the first try,
+even with care?
+
+| level | the task is | written by |
+|---|---|---|
+| `routine` | mechanical: the text says exactly what to type | Sonnet, medium |
+| `standard` | ordinary feature work with a clear description | Opus, medium |
+| `hard` | interacting rules, states or orderings, hidden edge cases, behaviour that must not change | Opus, high |
+| `critical` | adversarial or unbounded input, concurrency, a security boundary, data that cannot be repaired | Opus, xhigh |
+| handed back above `critical` | | Fable, high |
+
+The plan writer rates. Two things can raise that: the plan reviewer, by saying so, and what the
+review found (one or two serious findings in a task, one level; three or more, two). The higher of
+the two counts, not their sum. A critical finding, or one in critical code, also gets its patcher at xhigh.
+
+**Each run has stakes**: what would a mistake cost if it shipped? Recon rates them, and the
+spec writer, the plan writer and both document reviewers can raise them.
+
+| stakes | when | spec and plan writers | their reviewers | defect hunt and re-review |
+|---|---|---|---|---|
+| `low` | nobody outside the team would notice | Opus, medium | Opus, high | Opus, high; xhigh when a slice is critical |
+| `normal` | everything else | Opus, high | Opus, high | Opus, high; xhigh when a slice is critical |
+| `high` | stored data, money or access could be lost, or an interface outsiders use broken, or it cannot be undone | Opus, xhigh | **Fable, high** | **Fable, high** |
+
+The requirement trace stays on Opus at high. No check is ever skipped to save, and no reviewer
+runs below `high`. Ratings only go up after the first one.
+
+**What you do.** Pass `stakes` when the conversation has settled it: the user said this touches
+billing, or that it is a throwaway. Leave it out otherwise. When the invocation carries
+`docModels:better` (`/verified-build docModels:better <the idea>`), or the user asks in words
+for stronger models on the spec and the plan, pass `docJudge:'fable'` and treat the rest as the
+`task`; no token, or `docModels:default`, leaves it to the run. When the user wants to keep
+Fable out of it, pass `maxModel:'opus'`. Name a model or an effort yourself only when the user
+did. Because high stakes cost more before the cost gate asks, say in the launch message what a
+run costs at normal and at high stakes.
+
+What the engine's own estimate says at list prices, for eight tasks (one routine, two standard,
+three hard, two critical unless the row says otherwise):
 
 | | documents | code | total |
 |---|---|---|---|
-| default, every task hard | USD 21 | USD 25 | USD 45 |
-| default, half of them routine | 21 | 21 | 42 |
-| default, every task routine | 21 | 17 | 38 |
-| `coder:'sonnet'` | 21 | 16 | 37 |
-| `docModels:better` (`docJudge:'fable'`), every task hard | 37 | 25 | 61 |
-| `codeJudge:'fable'`, every task hard | 21 | 29 | 50 |
-
-Fable on the documents is for a run where the *design* is the risk: an unfamiliar domain, a
-migration whose shape you cannot picture. Fable on the diff (`codeJudge:'fable'`) is the
-cheaper way to get its judgement once, on the thing that ships. Leave both alone when the
-task is well understood. Anything but `sonnet` / `opus` / `fable` (and `auto` for `coder`)
-is refused in the run log and the lane keeps its default.
+| stakes low | USD 17 | USD 26 | USD 43 |
+| stakes normal | 21 | 26 | 47 |
+| stakes high | 40 | 28 | 68 |
+| stakes high, `maxModel:'opus'` | 26 | 26 | 52 |
+| every task standard, stakes normal | 21 | 17 | 38 |
+| every task critical, stakes normal | 21 | 40 | 60 |
+| `coder:'sonnet'`, stakes normal | 21 | 18 | 39 |
+| `auto:false`, every task hard | 21 | 24 | 45 |
 
 ## When the run pauses with questions
 
@@ -319,16 +370,19 @@ estimate is arithmetic: a per-agent token profile measured over 117 runs, priced
 Anthropic's first-party API list prices, that is, what a **non-subscription licence** would
 be billed. It carries `spent_so_far_usd` (the documents, already written), `ahead_usd` with
 a low–high band of 0.6x–1.6x (the middle 80% of measured planned runs lay between 0.63x and
-1.45x), `total_expected_usd`, `of_which_from_unmeasured_assumptions_usd` (lanes whose job
-changed in v2.0.0 and have no runs behind them yet), the price table, and a `breakdown` that
-names the model of every row. It does not count what the smaller worker agent saves, so
+1.45x), `total_expected_usd`, `of_which_from_unmeasured_assumptions_usd` (lanes on a
+model or at an effort no past run used, or whose job changed in v2.0.0), the price table, and a `breakdown` that
+names the model and effort of every row. It does not count what the smaller worker agent saves, so
 expect it to be high.
 
 Do this:
 
 1. Show the user the figure as a short table: spent so far, ahead (low–high), total,
    and the share resting on assumptions; say in one line that it is API list pricing and
-   that a subscription is not billed per token but the size of the run is the same.
+   that a subscription is not billed per token but the size of the run is the same. Under it,
+   what the run decided, from `auto`: the stakes and why, and the levels of the slices
+   (`auto.slices`), naming the critical ones and any the review raised. The user can still pin
+   `coder`, `codeJudge` or `reviewLenses` here without paying for the documents again.
 2. Ask with one `AskUserQuestion`: proceed, or stop. Never approve on the user's
    behalf, and never pass `approveEstimate:true` or `maxUsd` on the first launch to skip
    the gate unless the user has said so for that run.
@@ -367,8 +421,9 @@ reviewer's `clean:true` over a non-empty findings list, without `diff_reviewed`,
 the repo has checks — without `executed:true` is treated as not clean (the reviewer's own
 word is kept as `claimed_clean`).
 
-- `stage:'probe'` — a model, or the worker agent type, is not usable from this session;
-  nothing ran. `error` says which and what to do.
+- `stage:'probe'` — a model, or the worker agent type, is not usable from this session.
+  `error` says which and what to do. Usually nothing ran; when it was Fable, probed late, the
+  documents may be written, and the relaunch in `error` replays them.
 - `stage:'recon'` — the run never started: report the reason (dirty tree, trunk, not a
   repo, git missing) and what to do about it, rather than describing it as a failed build.
 - `stage:'spec'` / `'plan'` — a document writer returned nothing after its fallback, or
@@ -432,7 +487,13 @@ Otherwise report these, in this order:
 7. **`metrics`** — blocking findings at the first review, per slice, and what the patch
    round left behind. Report it in one line against the baselines in "Tuned from 117 runs";
    it is the evidence for the next change to this skill.
-8. **`models`** — what actually ran: `implement_by_slice`, `patch`, `review`, `spec`,
+8. **`auto`** — what the run decided and why: `stakes` (level, who said so, what would be
+   lost, who raised it), and per slice its level, the reason, the model and effort,
+   `raised_because`, and `handed_back` where the first agent gave it up. Say the stakes and
+   any raised or handed-back slice in a line or two. `metrics.by_level` has slices, blocking
+   findings and hand-backs per level: when a level's figure is far from its baseline in
+   "Tuned from 117 runs", say so, because that is what the table gets corrected from.
+   **`models`** — what actually ran: `implement_by_slice`, `patch`, `review`, `spec`,
    `plan`, `doc_review`. **`models.fallbacks.used`** lists lanes whose model returned
    nothing and were re-run once on another tier. Say which verdicts came from a fallback:
    "reviewed by Fable because Opus was overloaded" is a different sentence from "reviewed by
@@ -469,6 +530,11 @@ report, work through **every** entry in `for_orchestrator`, critical first, mino
 4. Report every entry with its outcome: **fixed** (with the commit), **refuted**
    (with the evidence), or **left open** (with why, which should be rare and never
    "it was only minor"). A finding you did not look at is left open, and you say so.
+
+**When the list is long or contested, get help.** With more than five entries, or a disputed or
+critical one you cannot settle by reading, and this session below `xhigh`: give those entries to
+one `general-purpose` agent with `model:'opus'` and `effort:'xhigh'`, their full text, the diff
+command, the spec and plan paths, and rules 1 to 3. Read its diff yourself before you report it.
 
 A list of findings you decided not to touch is not a shipped state; it is homework handed
 back to the person who paid for the run to avoid it.
@@ -522,8 +588,8 @@ What that says, and what changed because of it:
    So one stronger patcher takes the findings that share a file and must check the siblings
    and the inputs that worked.
 7. **Every agent started with about 47,000 tokens** of tool, skill and connector listings and
-   instructions, which came to 18% of all spend. The worker agent starts with about a third
-   of that.
+   instructions, which came to 18% of all spend. The worker agent starts with about half of
+   that in a real repo, a third in an empty directory.
 8. **Documents and review ids leaked into public repos**, hence `trackDocs` and the rule
    against ids in commit messages.
 
@@ -533,12 +599,38 @@ behind it yet: the contract plan, Opus as an implementer and the two-lens review
 inferences from the numbers above. The second lens also looks for more, so a higher count at
 the first review is not by itself worse; what the re-review still finds
 (`metrics.after_patch_blocking`; 90 over 71 patched runs, so 1.3 each) is the fairer test. If
-v2 runs do worse on it, `planStyle:'code'`, `docWriter:'sonnet'`, `coder:'sonnet'`,
+v2 runs do worse on it, `auto:false`, `planStyle:'code'`, `docWriter:'sonnet'`, `coder:'sonnet'`,
 `reviewLenses:1` and `agentType:''` together are close to v1.8.1.
+
+**The ratings (v2.1.0).** The levels and stakes were tried on the same runs before they were
+built in. A model rated all 681 slices from their text alone, without knowing how they ended:
+
+| level | slices | blocking findings per slice | cost against the average slice |
+|---|---|---|---|
+| routine | 57 | 0.02 | 0.6x |
+| standard | 225 | 0.12 | 0.8x |
+| hard | 293 | 0.20 | 1.0x |
+| critical | 106 | 0.61 | 1.8x |
+
+Number of files, directories and topic words said next to nothing. A plan review's findings add
+to the rating: 0.10 per slice where it had none in the task, 0.24 for one or two, 0.95 for three or
+more. With both, the critical level held 29% of the slices and 60% of the blocking findings.
+Sonnet rated the stakes of 107 runs the same way: 7 low, 63 normal, 37 high, with 1.0, 1.1 and
+2.05 blocking findings per run. At the same level, slices whose documents Opus wrote and Fable
+reviewed had 0.10 blocking findings and those by Sonnet and Opus 0.29.
+
+The last column is by the rating from the text. With the review's raises on top a critical slice
+cost 1.4x, because the level then holds more slices. The estimate prices a run at the raised
+levels and takes 0.6, 0.75, 0.95 and 1.5.
+
+What that does not say: it shows **where** builds go wrong, not that a stronger setting there
+puts it right. Every past implementer was a Sonnet at `high`; Opus as an implementer, and any
+effort but `high`, are taken from Anthropic's published results, not from these runs. The figures
+per level are the baseline to hold `metrics.by_level` against.
 
 ## Why these models, and what it costs
 
-The models are **pinned in the workflow, not inherited from your session**. At list prices,
+The models are **chosen in the workflow, not inherited from your session**. At list prices,
 USD per million tokens:
 
 | | input | output | cache read | cache write |
@@ -555,8 +647,12 @@ and Opus now pay the same for those. What a stronger model costs is its output a
 read. Sonnet is half of Opus on every meter: worth taking for mechanical work, and too small
 a difference to save on a hard slice whose bug costs a patch and a re-review.
 
-**`effort`** scales output tokens, the dearest meter on every row. `high` is the default;
-reach for `max` only when correctness matters more than cost.
+**Effort** is how thorough an agent is; the model is how capable it is. Work that goes wrong
+because something was skipped (an edge case, a caller, a second run) wants more effort; work
+that was clearly tried and is still wrong wants a stronger model. That is why the levels climb
+in effort first and only the last step changes to Fable. At `medium` an agent uses roughly 0.7
+of the tokens it uses at `high`, at `xhigh` roughly 1.25 of them (Anthropic's published runs of
+the 5.x models; not measured here). `max` is never chosen by the run.
 
 **Fallback tiers.** `agent()` returns nothing when a subagent dies on a terminal API error
 after the runtime's own retries, and a review that returned nothing is a diff nobody

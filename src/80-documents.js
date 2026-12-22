@@ -32,6 +32,8 @@ let SPEC_PATH = SPEC_PATH_IN || (FROM === 'spec' && looksLikePath(TASK) ? TASK.t
 let PLAN_PATH = PLAN_PATH_IN || (FROM === 'plan' && looksLikePath(TASK) ? TASK.trim() : '')
 let planDoc = null
 let planReindexed = false
+// The tasks as the plan writer rated them, before any review touched the file.
+let writerTasks = []
 
 // The runtime phase a document lane reports under.
 function docPhase(kind) {
@@ -104,7 +106,7 @@ async function applyAnswers(stage, docPath, questions) {
       '  "Decisions taken by the owner" (question, decision, date ' + TODAY + ').',
       '- ' + DOC_SAVE_RULES,
     ].join('\n'),
-    { label: stage + '-answers', phase: docPhase(stage), model: DOC_JUDGE, effort: EFFORT, schema: FOLD_SCHEMA }
+    { label: stage + '-answers', phase: docPhase(stage), ...settingFor('doc_edit'), row: 'answers', schema: FOLD_SCHEMA }
   )
   // The owner's answer goes on the record only once an author has written it into the
   // document; an author that returned nothing leaves "pending owner" in the text, and
@@ -128,6 +130,7 @@ function answersLost(stage, docPath) {
 function docLaneLost(kind, rounds) {
   const lost = rounds.find((r) => r.lost)
   if (!lost) return null
+  if (lost.lost === 'fable') return { ...fableStop, documents: documentsReport() }
   const what = lost.why
     ? 'the ' + kind + ' review of round ' + lost.round + ' never reached the document: ' + lost.why + '; '
     : 'the ' + kind + ' ' + lost.lost + ' of round ' + lost.round + ' returned nothing after its fallback; '
@@ -136,12 +139,23 @@ function docLaneLost(kind, rounds) {
     recon, documents: documentsReport(), lane_errors: laneErrors }
 }
 
+// What a plan reviewer does with the levels. A raise is a finding so that it goes through the
+// same proof of edit as the rest; `minor`, so that it does not count as a problem in the task.
+const RISK_CHECK = [
+  '- Risk. The level on a task\'s Risk line decides which model writes it and how hard it thinks. Raise one that is',
+  '  too low, on that line, with the reason; leave one that is too high. A level you raise is a finding of its own, `minor`.',
+  '  Give every finding the numbers of its tasks in `tasks`, as the file has them when you are done: a task you found',
+  '  serious problems in is built at a higher level.',
+]
+
 async function reviewAndFold(kind, docPath, extra, writerSha) {
   // kind: 'spec' | 'plan'. Returns the list of {review, fold, edit} rounds; `fold` is derived
   // from the same agent's dispositions so the consumers keep their shape.
   const out = []
   let priorSha = String(writerSha || '')
   for (let r = 1; r <= DOC_ROUNDS; r++) {
+    // Asked before every round: the round before this one may have raised the stakes.
+    if (await fableLost('doc_review')) { out.push({ round: r, review: null, fold: null, lost: 'fable' }); break }
     phase(docPhase(kind))
     const review = await callAgent(
       [
@@ -193,7 +207,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
               '- What it will also trip. Grep the tests, guard scripts, golden files, counts and documents for what each task',
               '  changes. One that no task names will fail the check after everything is built.',
               '- Order and files. Does each task\'s "consumes" exist by then? Is every file two tasks touch in the overlap list?',
-              '- Risk. A task marked routine is written by a smaller model: is it really mechanical?',
+              ...RISK_CHECK,
               '- Code bodies in the plan are a finding: replace them by the behaviour they stood for.',
               'Do NOT run the test suite, build a task in a scratch copy or write its code to see whether it works: the engineer',
               'does that next. The smallest probe that settles one fact is fine.',
@@ -219,6 +233,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
               '  its findings were ones the implementers would have hit in their own red-green cycle.)',
               '- Task decomposition: clear boundaries; steps actionable; a test cycle per task.',
               '- Sequencing: tasks in an order where each one\'s Consumes already exists.',
+              ...RISK_CHECK,
               'Calibration: flag only what would cause an implementer to build the wrong thing or get stuck.',
             ].join('\n')),
         '',
@@ -227,6 +242,9 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
         '- Every finding carries EVIDENCE: the command you ran and what it printed, the file:line you read, the',
         '  two sentences that contradict each other. Under uncertainty, raise it — you will verify it yourself',
         '  in Part 2 before it changes anything; a false negative costs a build.',
+        '- STAKES. Rate in `stakes` what a mistake in this work would cost if it shipped, now that you have read it all, and',
+        '  say in `stakes_why` what exactly would be lost. Only a loss you can name makes it high.' + (AUTO && !STAKES_PIN
+          ? ' The run is rated `' + stakes.level + '`\n  so far' + (stakes.why ? ' (' + stakes.why + ')' : '') + '; your rating can raise that, not lower it.' : ''),
         '- status "approved" ONLY if you read the whole document and found nothing meeting that bar; then Part 2',
         '  and Part 3 are empty, and commit_sha and document_diff_stat are empty.',
         '- A decision the document took that the OWNER should make (money, risk, data, ownership, a reversal',
@@ -250,6 +268,10 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
         '  line ranges (re-measure them), test names. No placeholders may appear as a result of a fold-in.',
         '- Fix only what a finding names. A fold-in is not a rewrite: do not restructure, re-scope or polish',
         '  sections no finding touches.',
+        ...(kind === 'plan' ? [
+          '- Never renumber a task: its number is its name in your findings and in the build. A task you add takes the next',
+          '  free number and stands in the file where it has to run; tasks that share files run in the order of the file.',
+        ] : []),
         '- Append a "## Fold-in record (review round ' + r + ')" section: a table of every finding id, severity,',
         '  disposition (folded / withdrawn) and what changed or why not.',
         '- ' + DOC_SAVE_RULES + (TRACK_DOCS ? ' Report the commit in commit_sha.' : ''),
@@ -264,9 +286,10 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
             'unchanged file gets an editor sent after it, and if that fails too the run stops before anything is built.'),
         (r > 1 ? '\nThis is review round ' + r + '; the fold-in of round ' + (r - 1) + ' is already in the file.' : ''),
       ].join('\n'),
-      { label: kind + '-review:r' + r, phase: docPhase(kind), model: DOC_JUDGE, effort: EFFORT, schema: DOC_REVIEW_SCHEMA }
+      { label: kind + '-review:r' + r, phase: docPhase(kind), ...settingFor('doc_review'), row: kind === 'spec' ? 'doc_review' : 'plan_review', schema: DOC_REVIEW_SCHEMA }
     )
     if (!review) { out.push({ round: r, review: null, fold: null, lost: 'reviewer' }); break }
+    rateStakes(review.stakes, review.stakes_why, 'the ' + kind + ' reviewer')
     const findings = Array.isArray(review.findings) ? review.findings : []
     const folded = findings.filter((f) => f.disposition === 'folded')
     const withdrawn = findings.filter((f) => f.disposition !== 'folded')
@@ -296,7 +319,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
               '  it must list the document.'
             : '- Leave `document_diff_stat` empty.'),
         ].join('\n'),
-        { label: kind + '-edit:r' + r, phase: docPhase(kind), model: DOC_JUDGE, effort: EFFORT, schema: EDIT_SCHEMA }
+        { label: kind + '-edit:r' + r, phase: docPhase(kind), ...settingFor('doc_edit'), row: 'doc_review', schema: EDIT_SCHEMA }
       )
       const still = edit ? docEditUnproven(findings.length, edit.commit_sha, edit.document_diff_stat, docPath, priorSha, TRACK_DOCS) : 'returned nothing after its fallback'
       if (still) {
@@ -421,11 +444,14 @@ if (FROM === 'idea') {
       '  complete either way. The run will pause and ask the owner. Everything below that bar, decide.',
       '  A question the owner has already answered above is settled: never raise it again.',
       OWNER_NOT_ASKED_NOTE,
+      '- Rate the `stakes` of what you designed: what a mistake in it would cost if it shipped. High needs a loss you can',
+      '  name; it puts stronger reviewers on everything after you.',
       '- ' + DOC_SAVE_RULES,
     ].join('\n'),
-    { label: 'spec', phase: 'Spec', model: DOC_WRITER, effort: EFFORT, schema: SPEC_SCHEMA }
+    { label: 'spec', phase: 'Spec', ...settingFor('doc_write'), row: 'spec', schema: SPEC_SCHEMA }
   )
   if (!spec) return { ok: false, stage: 'spec', error: 'the spec writer returned nothing', recon }
+  rateStakes(spec.stakes, spec.stakes_why, 'the spec writer')
   SPEC_PATH = spec.path
   documents.spec = spec
   documents.decisions.push(...(spec.decisions || []).map((d) => ({ stage: 'spec', ...d })))
@@ -474,11 +500,13 @@ if (FROM === 'idea' || FROM === 'spec') {
       (PLAN_STYLE === 'contract'
         ? '  Constraints, the spec sections its requirements name, and the `task_summary` and `shared_context` you return.\n' +
           '  At most ' + MAX_SLICES + ' tasks.\n' +
-          '- A task you mark routine is written by a smaller, faster model than a hard one.'
+          '- The risk level you give a task decides which model writes it and how hard it thinks. Too low costs a review round,\n' +
+          '  too high costs tokens.'
         : '  Constraints and a short shared context. So a task must be complete in itself: files with measured\n' +
           '  line ranges, exact Consumes/Produces, the failing test as real code, the implementation as real code,\n' +
           '  the exact commands, the commit message. At most ' + MAX_SLICES + ' tasks. The plan also carries a\n' +
-          '  "## Requirements" table: id, requirement, where in the spec, task.'),
+          '  "## Requirements" table: id, requirement, where in the spec, task.\n' +
+          '- Under its heading every task also carries this line:\n' + RISK_LINE.map((l) => '  ' + l).join('\n')),
       '- Tasks that touch a common file run one after another. Keep such chains at four or fewer; merge',
       '  where a chain would be longer. Prefer tasks that are file-disjoint.',
       '- Two reviewers who did not write the code then attack the whole diff: one traces every requirement in the',
@@ -501,9 +529,11 @@ if (FROM === 'idea' || FROM === 'spec') {
       '  and asks. Everything below that bar, decide and record.',
       OWNER_NOT_ASKED_NOTE,
     ].join('\n'),
-    { label: 'plan-doc', phase: 'Plan', model: DOC_WRITER, effort: EFFORT, schema: PLANDOC_SCHEMA }
+    { label: 'plan-doc', phase: 'Plan', ...settingFor('doc_write'), row: 'plan_doc', schema: PLANDOC_SCHEMA }
   )
   if (!planDoc) return { ok: false, stage: 'plan', error: 'the plan writer returned nothing', recon, documents }
+  rateStakes(planDoc.stakes, planDoc.stakes_why, 'the plan writer')
+  writerTasks = planDoc.tasks
   PLAN_PATH = planDoc.path
   documents.plan = planDoc
   documents.decisions.push(...(planDoc.decisions || []).map((d) => ({ stage: 'plan', ...d })))
@@ -529,7 +559,8 @@ if (FROM === 'idea' || FROM === 'spec') {
   const appliedPlan = await applyAnswers('plan', PLAN_PATH, planQuestions)
   if (appliedPlan === false) return answersLost('plan', PLAN_PATH)
   if (appliedPlan) log('plan: owner answers recorded (' + (appliedPlan.commit_sha || 'no commit') + ')')
-  planReindexed = documents.plan_reviews.some((r) => r.fold && r.fold.commit_sha) || Boolean(appliedPlan && appliedPlan.commit_sha)
+  // A reviewer that reports a new commit changed the file, whatever else it reports.
+  planReindexed = documents.plan_reviews.some((r) => (r.fold && r.fold.commit_sha) || (r.review && changedSha(r.review.commit_sha, planDoc.commit_sha))) || Boolean(appliedPlan && appliedPlan.commit_sha)
 }
 
 // There is no consolidated decision recorder (removed 2026-09-12: a 6-minute Sonnet lane
@@ -546,12 +577,12 @@ if (planReindexed && planDoc) {
       'Read ' + PLAN_PATH + ' as it stands NOW and report it as an index. Copy; judge nothing and edit nothing.',
       '- `requirements`: every row of its "## Requirements" table, in order, with `not_built_because` where the row says',
       '  no task builds it.',
-      '- `tasks`: every "### Task N" section in order: its files, the requirement ids it delivers, its risk, what "done"',
+      '- `tasks`: every "### Task N" section in order: its files, the requirement ids it delivers, its risk and the reason given for it, what "done"',
       '  is, and its line range (`grep -n "^### Task"`; a section ends where the next heading of its level or higher starts).',
       '- `global_constraints_lines`: the range of "## Global Constraints".',
       '- `commit_sha`: ' + (TRACK_DOCS ? '`git rev-parse HEAD`' : 'the first field of `sha256sum ' + PLAN_PATH + '`') + '. Leave `task_summary`, `shared_context`, `open_questions` and `decisions` out.',
     ].join('\n'),
-    { label: 'plan-index', phase: 'Plan review', model: LIGHT, effort: 'low', schema: PLANDOC_SCHEMA }
+    { label: 'plan-index', phase: 'Plan review', model: LIGHT, effort: 'low', row: 'plan_index', schema: PLANDOC_SCHEMA }
   )
   if (remeasured) {
     planDoc = { ...remeasured, path: PLAN_PATH, decisions: planDoc.decisions || [], open_questions: planDoc.open_questions || [],

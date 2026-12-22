@@ -10,6 +10,8 @@ const fallbacksUsed = []
 // phase table in the skill was reconstructed from transcripts by hand; this makes the
 // next run report it, so the question "which stage is slow" has an answer in the result.
 const laneTimings = []
+// What ran so far, as the estimate counts it: the profile row, the model and the effort.
+const spentLanes = []
 // The Workflow runtime forbids the wall clock in a script (a script must replay identically
 // on resume) and since 2026-09-12 rejects the script text statically before it runs. The
 // monotonic clock is the one it leaves; where the sandbox has none, a lane's seconds are
@@ -43,18 +45,23 @@ function typed(opts) {
 // parallel() a throw silently turned a whole implement group into null, and at top
 // level it aborted the run with no report. Every failure now lands in laneErrors and
 // the lane returns null, which every caller already handles.
+// `row` is the lane's row in the token profile; it is the engine's own and never reaches
+// agent().
 async function callAgent(prompt, opts) {
   const t0 = clock()
-  try { return await callAgentInner(prompt, opts) }
+  const { row, ...o } = opts || {}
+  // What the answer came from: the fallback, when that is what answered.
+  const ran = { model: o.model || null, effort: o.effort || null }
+  try { return await callAgentInner(prompt, o, ran) }
   finally {
-    const o = opts || {}
     const secs = elapsed(t0)
-    laneTimings.push({ label: o.label || 'agent', phase: o.phase || null, model: o.model || null, seconds: secs })
-    log((o.label || 'agent') + ': ' + (secs == null ? '?' : secs + 's') + ' (run at +' + (elapsed(RUN_T0) == null ? '?' : elapsed(RUN_T0) + 's') + ')')
+    if (row) spentLanes.push({ row: row, model: ran.model, effort: ran.effort })
+    laneTimings.push({ label: o.label || 'agent', phase: o.phase || null, ...ran, seconds: secs })
+    log((o.label || 'agent') + ' [' + (ran.model || '?') + '/' + (ran.effort || '?') + ']: ' + (secs == null ? '?' : secs + 's') + ' (run at +' + (elapsed(RUN_T0) == null ? '?' : elapsed(RUN_T0) + 's') + ')')
   }
 }
 
-async function callAgentInner(prompt, opts) {
+async function callAgentInner(prompt, opts, ran) {
   const o = typed(opts || {})
   const label = o.label || 'agent'
   let first = null
@@ -74,11 +81,16 @@ async function callAgentInner(prompt, opts) {
   }
   log(label + ': ' + (o.model || 'default') + ' ' + why + ' - retrying once on ' + fb)
   fallbacksUsed.push({ label: label, primary: o.model || null, fallback: fb })
+  // Auto makes up for a weaker model with effort here too, so the agent that takes over from
+  // Fable is not a weaker one than the Opus agent before it.
+  const again = AUTO && !EFFORT_PIN ? settle([o.model, o.effort], { model: fb }) : { model: fb, effort: o.effort }
   try {
-    const second = await agent(prompt, { ...o, model: fb, label: label + ':fb-' + fb })
+    const second = await agent(prompt, { ...o, ...again, label: label + ':fb-' + fb })
     if (second === null || second === undefined) {
       laneErrors.push({ label: label + ':fb-' + fb, model: fb, error: 'returned nothing (terminal API error, or skipped)' })
       log(label + ': the fallback on ' + fb + ' returned nothing too - lane lost')
+    } else {
+      Object.assign(ran, again, { fallback_from: o.model + '/' + o.effort })
     }
     return second === undefined ? null : second
   } catch (e) {

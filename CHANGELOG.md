@@ -1,5 +1,55 @@
 # Changelog
 
+## v2.1.0 — 2026-12-22
+
+**The run picks its own models and effort, stage by stage and slice by slice.** Agents rate the
+work; a fixed table turns a rating into a model and an effort. Nothing has to be chosen before a
+run, everything can still be pinned, and `auto:false` is v2.0.0's routing.
+
+Why ratings: 681 slices of 107 past runs were rated blind, from their text alone. Serious
+findings per slice at the first review came out at 0.02 / 0.12 / 0.20 / 0.61 for the four levels,
+while file counts, directories and topic words predicted next to nothing. Findings of the plan
+review add to that (0.10 per slice without any, 0.95 with three or more). The stakes of the same
+runs, rated blind: 7 low, 63 normal, 37 high, with 1.0 / 1.1 / 2.05 findings per run. None of
+this shows that a stronger setting puts it right: every past implementer was a Sonnet at `high`.
+
+- **Four levels per slice** (`risk`: `routine`, `standard`, `hard`, `critical`; missing = hard),
+  with `risk_why`. Sonnet medium, Opus medium, Opus high, Opus xhigh. The plan writer rates, the
+  plan reviewer can raise, and its folded critical or major findings raise a task by one level
+  (one or two of them) or two (three or more). Document findings carry `tasks` for that.
+- **Stakes per run** (`low`, `normal`, `high`), from Recon, raised by the spec writer, the plan
+  writer or a document reviewer; `stakes` settles them. High puts both document reviewers, the
+  defect hunt and the re-review on Fable, and the writers at xhigh.
+- **A slice harder than its level is handed back once.** The implementer reports
+  `blocked_by:'too_hard'` with a `handover`; one fresh, stronger agent continues
+  (`impl:<id>:up`; at least at hard, Fable above critical). `needs_decision` and `outside` are not sent up.
+- **Reviewers get a list of where to start**: critical, raised, handed-back and unfinished slices,
+  and each author's `least_sure`. With the orchestrator's own slices, a critical one or high
+  stakes bring the second first reviewer; a small low-stakes run from a document has one.
+- **Fable is probed only when the run comes to need it**, before the document reviews or the build.
+  Without it the run stops with the relaunch to make (`maxModel:'opus'`); everything before
+  replays. A critical slice handed back is not probed for: it falls back to Opus at xhigh.
+- **A lane that falls back from Fable runs on Opus at xhigh**, and `auto.lanes`, `timing` and
+  `models` name the model the answer came from, not the one that was asked first.
+- **A slice its author reports as unfinished makes the run not ok** when no review finding says
+  what is missing. It used to pass.
+- **New arguments**: `stakes`, `auto`, `maxModel`. `docWriter`, `docJudge` and `codeJudge`
+  default to `auto`, `effort` too; a name pins the lane as before. A pin of `coder`, `codeJudge`
+  or `reviewLenses` added at the cost gate no longer makes the documents run again.
+- **The estimate prices every lane at its own model and effort**, and a slice by its level. A
+  row is `measured` only where past runs used that model at `high`. Eight mixed tasks: USD 43 /
+  47 / 68 at low / normal / high stakes (v2.0.0: 45 for eight hard ones).
+- **New in the result**: `auto` (also at the cost gate): the stakes and who said so, each slice's
+  level and reason, what was raised or handed back, the model and effort of every lane.
+  `metrics.by_level` replaces `metrics.hard_slices`; `estimate.slices_by_level` replaces
+  `estimate.hard_slices`. `models.spec`, `plan`, `doc_review`, `owner_answers`, `patch` and
+  `review` are `null` when that lane did not run.
+- `/verified-build-small` asks for `effort: xhigh` for its own turn, where the slices are written.
+  Both skills send a long or contested list of leftovers to an Opus agent at xhigh.
+
+Upgrading: prompts and options changed, so a paused v2.0.0 run resumed on this engine replays
+nothing past the probes; one in flight keeps its own script. Restart sessions after the install.
+
 ## v2.0.0 — 2026-12-22
 
 **The plan no longer holds the code; requirements are counted; two reviewers attack the diff.**

@@ -1,24 +1,163 @@
 export const meta = {
   name: 'build-verify-patch',
-  description: 'From an idea: Opus writes the spec, then a plan that is a contract (requirements, interfaces, behaviours, tests; no code), each adversarially reviewed and folded in; fresh implementers write the code once, hard slices on Opus and routine ones on Sonnet; two parallel reviews attack the diff, one per requirement and one for defects; one patch round closes critical/major findings',
+  description: 'From an idea: a spec, then a plan that is a contract (requirements, interfaces, behaviours, tests; no code), each adversarially reviewed and folded in; fresh implementers write the code once; two parallel reviews attack the diff, one per requirement and one for defects; one patch round closes critical/major findings. The agents rate how hard each task is and what a mistake would cost, and the engine picks each lane\'s model and effort from that',
   whenToUse: 'A multi-file feature, refactor, migration or non-trivial bugfix where you want the design pinned down, the code verified by an agent that did not write it, and attacked before you trust it. Works on any git repo in any language. Overkill for a one-line fix. With from:\'slices\' (the /verified-build-small skill) the orchestrator supplies the slices itself: no spec, no plan, no slicer — implement, review, patch, re-review.',
   phases: [
-    { title: 'Probe', detail: 'one trivial call per primary model: is each of them enabled for this account, and is the slim worker agent installed?' },
-    { title: 'Recon', detail: 'sonnet reads the repo: git state, ecosystem, how it verifies itself, where the idea lands, what the owner must decide first', model: 'sonnet' },
-    { title: 'Spec', detail: 'opus (docWriter overrides) turns the idea into a spec with numbered requirements, from recon\'s map and the owner\'s answers', model: 'opus' },
-    { title: 'Spec review', detail: 'opus (docJudge overrides) adversarially reviews the spec, then folds its own findings in', model: 'opus' },
-    { title: 'Plan', detail: 'opus (docWriter overrides) writes the contract: a requirement ledger and one task per slice, with interfaces, behaviours and tests, no code bodies', model: 'opus' },
-    { title: 'Plan review', detail: 'opus (docJudge overrides) adversarially reviews the contract against the spec and the tree, then folds its own findings in', model: 'opus' },
-    { title: 'Slice', detail: 'the plan\'s tasks become slices without an agent; opus cuts them only when there is no plan the engine wrote', model: 'opus' },
-    { title: 'Implement', detail: 'one fresh agent per slice: opus for a hard slice, sonnet for a routine one (coder overrides)' },
-    { title: 'Review', detail: 'two parallel reviews of the combined diff: every requirement traced to code and test, and a defect hunt that re-runs the repo\'s check (codeJudge overrides the model)', model: 'opus' },
-    { title: 'Patch', detail: 'one agent per group of findings that share a file fixes the critical/major ones; then one re-review of the whole diff (1 round by default)', model: 'opus' },
+    { title: 'Probe', detail: 'one trivial call per primary model: is each of them enabled for this account, and is the slim worker agent installed? (fable only when the run comes to need it)' },
+    { title: 'Recon', detail: 'sonnet reads the repo: git state, ecosystem, how it verifies itself, where the idea lands, what the owner must decide first, and what is at stake', model: 'sonnet' },
+    { title: 'Spec', detail: 'opus (docWriter overrides) turns the idea into a spec with numbered requirements, from recon\'s map and the owner\'s answers' },
+    { title: 'Spec review', detail: 'opus, or fable when the stakes are high (docJudge overrides), adversarially reviews the spec, then folds its own findings in' },
+    { title: 'Plan', detail: 'opus (docWriter overrides) writes the contract: a requirement ledger and one task per slice, with a level, interfaces, behaviours and tests, no code bodies' },
+    { title: 'Plan review', detail: 'opus, or fable when the stakes are high (docJudge overrides), adversarially reviews the contract against the spec and the tree, then folds its own findings in; what it finds raises the level of a task' },
+    { title: 'Slice', detail: 'the plan\'s tasks become slices without an agent; opus cuts them only when there is no plan the engine wrote' },
+    { title: 'Implement', detail: 'one fresh agent per slice, on the model and effort its level calls for (coder overrides); one that finds its slice harder than that hands it to a stronger agent, once' },
+    { title: 'Review', detail: 'two parallel reviews of the combined diff: every requirement traced to code and test, and a defect hunt that re-runs the repo\'s check (codeJudge overrides the model)' },
+    { title: 'Patch', detail: 'one agent per group of findings that share a file fixes the critical/major ones; then one re-review of the whole diff (1 round by default)' },
   ],
 }
 
 // GENERATED by build.js from src/*.js — do not edit this file. Edit the part named in
 // the marker above each section, then run `node build.js`; check.sh fails when this
 // file is stale.
+
+// ===========================================================================
+// src/05-auto.js
+// ===========================================================================
+// ---------------------------------------------------------------------------
+// Auto-decide. Nobody has to choose models or effort before a run: the agents that know
+// the work RATE it (how hard each slice is, what a mistake in the run would cost), and
+// the tables below turn a rating into a model and an effort. Agents never name a model
+// themselves. That keeps every choice the same on a resume (a changed option is a changed
+// call, and a changed call is paid again), testable, and correctable in one place.
+//
+// What the ratings are worth, measured blind on 681 past slices from their text alone:
+// 0.02 / 0.12 / 0.20 / 0.61 serious findings per slice at the first review for routine /
+// standard / hard / critical. File counts, directories and topic words predicted next to
+// nothing. A plan review that raised 3 or more major findings on a task: 0.95 per slice.
+// The stakes of 107 past runs, rated blind by Sonnet from the task text with the words of
+// STAKES_ITEM: 7 low, 63 normal, 37 high; 1.0 / 1.1 / 2.05 serious findings per run.
+//
+// Three rules hold everywhere below:
+//   - a rating only ever goes UP after the first one: too low costs a review round, too
+//     high costs tokens;
+//   - auto changes who does a job and how hard they think, never whether a check happens,
+//     and no reviewer ever runs below `high`;
+//   - an argument the caller passed wins over the table.
+// ---------------------------------------------------------------------------
+const LEVELS = ['routine', 'standard', 'hard', 'critical']
+
+const STAKES = ['low', 'normal', 'high']
+
+const AUTO_TABLE = {
+  // Who writes a slice, by its level. `beyond` is one step past critical: a slice its first
+  // agent handed back.
+  implement: { routine: ['sonnet', 'medium'], standard: ['opus', 'medium'], hard: ['opus', 'high'], critical: ['opus', 'xhigh'], beyond: ['fable', 'high'] },
+  // The document lanes, by the stakes of the run. Slices whose documents Opus wrote and
+  // Fable reviewed had a third of the defects of slices at the same level whose documents
+  // Sonnet wrote and Opus reviewed (0.10 and 0.29 each, 46 and 23 runs); the writer changed
+  // too, so the reviewer's own share is not known. It doubles what a review costs.
+  doc_write: { low: ['opus', 'medium'], normal: ['opus', 'high'], high: ['opus', 'xhigh'] },
+  doc_review: { low: ['opus', 'high'], normal: ['opus', 'high'], high: ['fable', 'high'] },
+  doc_edit: { low: ['opus', 'medium'], normal: ['opus', 'high'], high: ['opus', 'high'] },
+  slice: { low: ['opus', 'high'], normal: ['opus', 'high'], high: ['opus', 'high'] },
+  // The review of the diff. Tracing requirements is reading; finding what breaks is where
+  // a stronger reviewer finds more.
+  trace: { low: ['opus', 'high'], normal: ['opus', 'high'], critical: ['opus', 'high'], high: ['opus', 'high'] },
+  hunt: { low: ['opus', 'high'], normal: ['opus', 'high'], critical: ['opus', 'xhigh'], high: ['fable', 'high'] },
+  patch: { normal: ['opus', 'high'], critical: ['opus', 'xhigh'] },
+}
+
+// auto:false is v2.0.0: routine slices on Sonnet, everything else on Opus, all at one effort.
+function fixedSetting(job, key) {
+  return [job === 'implement' && key === 'routine' ? 'sonnet' : 'opus', 'high']
+}
+
+// One row of the table, with the caller's pins applied. A stronger model that is not
+// allowed is made up for with effort; Fable starts at high and gains little above it.
+function settle(row, pin) {
+  const p = pin || {}
+  let [model, effort] = row
+  const allowed = p.model ? p.model : p.ceiling === 'opus' && model === 'fable' ? 'opus' : model
+  if (model === 'fable' && allowed !== 'fable') effort = 'xhigh'
+  if (model !== 'fable' && allowed === 'fable' && effort === 'xhigh') effort = 'high'
+  return { model: allowed, effort: p.effort || effort }
+}
+
+// A slice that declares no level, or one nobody knows, is hard.
+function levelOf(risk) {
+  return LEVELS.includes(risk) ? risk : 'hard'
+}
+
+function higher(order, a, b) {
+  return order.indexOf(b) > order.indexOf(a) ? b : a
+}
+
+function raisedBy(level, steps) {
+  return LEVELS[Math.min(LEVELS.length - 1, LEVELS.indexOf(levelOf(level)) + steps)]
+}
+
+// How many critical or major findings the plan's reviews folded in per task number.
+function findingsPerTask(reviews) {
+  const out = {}
+  for (const r of reviews || []) {
+    for (const f of (r && r.review && r.review.findings) || []) {
+      if (f.disposition === 'withdrawn' || (f.severity !== 'critical' && f.severity !== 'major')) continue
+      for (const n of new Set((Array.isArray(f.tasks) ? f.tasks : []).map(Number))) out[n] = (out[n] || 0) + 1
+    }
+  }
+  return out
+}
+
+// The writer's own entry for a task of the reviewed plan: by title, because a review can put
+// a task in front of the others; by number when the title was only reworded. null = a task
+// the review added.
+function writerTaskOf(task, before, now) {
+  const name = (t) => String((t && t.title) || '').trim().toLowerCase()
+  const same = (before || []).find((w) => name(w) && name(w) === name(task))
+  if (same) return same
+  const at = (before || []).find((w) => Number(w.n) === Number(task.n))
+  return at && !(now || []).some((t) => name(t) === name(at)) ? at : null
+}
+
+// The level a plan task is built at. `writer` is what the plan writer said, `now` what the
+// plan says after its review. The review's findings raise the WRITER's level, so a reviewer
+// who raised the rating for the same reason is not counted twice.
+function taskLevel(writer, now, hits) {
+  const steps = hits >= 3 ? 2 : hits >= 1 ? 1 : 0
+  const rated = levelOf(writer)
+  const level = higher(LEVELS, higher(LEVELS, rated, levelOf(now)), raisedBy(rated, steps))
+  const why = []
+  if (level !== rated) {
+    if (steps && raisedBy(rated, steps) === level) why.push('the plan review found ' + hits + ' serious problem(s) in this task')
+    if (levelOf(now) === level) why.push('the plan reviewer raised it')
+  }
+  return { level, rated, raised_because: why.join('; ') }
+}
+
+// How many agents make the first review. One agent asks both questions when the build is
+// small and little is at stake; two ask one each as soon as something is.
+function lensesFor(from, stakes, levels) {
+  const critical = levels.includes('critical')
+  if (from === 'slices') return stakes === 'high' || critical ? 2 : 1
+  return stakes === 'low' && levels.length <= 2 && !critical ? 1 : 2
+}
+
+// Did the implementer hand the slice back because it is harder than its level? `failed`
+// with no reason counts: an agent that got nowhere and cannot say why was out of its depth.
+// A slice waiting for a decision, or blocked by something outside it, stays where it is: a
+// stronger agent would only guess better.
+function handedBack(impl) {
+  const r = ((impl && impl.slice_results) || [])[0]
+  if (!r || r.status === 'done') return null
+  if (r.blocked_by === 'too_hard' || (r.status === 'failed' && !r.blocked_by)) return r
+  return null
+}
+
+// Where a handed-back slice goes: one level up, and never below hard.
+function nextLevel(level) {
+  const i = LEVELS.indexOf(levelOf(level)) + 1
+  return i >= LEVELS.length ? 'beyond' : higher(LEVELS, 'hard', LEVELS[i])
+}
 
 // ===========================================================================
 // src/10-knobs.js
@@ -119,8 +258,8 @@ if (FROM !== 'slices' && (SHARED_CONTEXT_IN || TASK_SUMMARY_IN)) log('ignoring a
 const MAX_PATCH_PER_ROUND = 15
 // One patcher takes every finding of a group that shares a file, up to this many.
 const MAX_FINDINGS_PER_PATCHER = 5
-// The two pinned tiers. LIGHT does the mechanical lanes (recon, the plan index) and the
-// slices marked routine; JUDGE cuts slices when no plan did.
+// The two tiers every run uses. LIGHT does the mechanical lanes (recon, the plan index)
+// and the routine slices; JUDGE is what the thinking lanes start from.
 const LIGHT = 'sonnet'
 const JUDGE = 'opus'
 // A value the engine does not know is refused OUT LOUD and the default stands: a typo
@@ -134,29 +273,26 @@ function pickModel(raw, dflt, what, extra) {
   log('ignoring ' + what + ':"' + m + '" — not one of ' + [...(extra || []), ...MODEL_ALIASES].join(' / ') + '; that lane stays on ' + dflt)
   return dflt
 }
-// The five DOCUMENT lanes: spec writer, plan writer, both document reviewers, and the
-// author that records the owner's answers. The writer moved to Opus in v2.0.0: with the
-// code gone from the plan, an Opus contract costs about half of what the Sonnet plan did.
-const DOC_WRITER = pickModel(input.docWriter, 'opus', 'docWriter')
-const DOC_JUDGE = pickModel(input.docJudge, JUDGE, 'docJudge')
-// Who writes the code. 'auto' (default) routes by the risk each slice declares: `routine`
-// goes to Sonnet, anything else — including a slice that declares nothing — to Opus, since
-// the implementer now does the thinking a plan full of code used to do. A model name puts
-// every implementer and patcher on it. Patchers are on Opus under 'auto': a patch lands
-// in code that just failed a review, which is never routine.
+// Pins. Every lane's model is 'auto' unless the caller names one: src/05-auto.js then picks
+// it from what the agents say about the work. A pin holds for its lanes in the whole run.
+// docWriter: the spec and the plan writer. docJudge: both document reviewers, the editor
+// sent after one, and the author that records the owner's answers. coder: every implementer
+// and patcher. codeJudge: every review of the diff.
+const DOC_WRITER = pickModel(input.docWriter, 'auto', 'docWriter', ['auto'])
+const DOC_JUDGE = pickModel(input.docJudge, 'auto', 'docJudge', ['auto'])
 const CODER = pickModel(input.coder, 'auto', 'coder', ['auto'])
-const PATCHER = CODER === 'auto' ? 'opus' : CODER
-function coderFor(slice) {
-  if (CODER !== 'auto') return CODER
-  return slice && slice.risk === 'routine' ? LIGHT : 'opus'
-}
-// Who attacks the diff (both first reviews and the re-review).
-const CODE_JUDGE = pickModel(input.codeJudge, JUDGE, 'codeJudge')
+const CODE_JUDGE = pickModel(input.codeJudge, 'auto', 'codeJudge', ['auto'])
+// One effort for every lane, or null: each lane's own. (The probe and the plan index are
+// on low either way.)
+const EFFORT_PIN = ['low', 'medium', 'high', 'xhigh', 'max'].includes(input.effort) ? input.effort : null
+if (input.effort != null && input.effort !== 'auto' && !EFFORT_PIN) log('ignoring effort:' + JSON.stringify(input.effort) + ' — not one of low / medium / high / xhigh / max / auto')
+// What a mistake in this run would cost, when the caller already knows: low, normal, high.
+const STAKES_PIN = ['low', 'normal', 'high'].includes(input.stakes) ? input.stakes : null
+if (input.stakes != null && input.stakes !== 'auto' && !STAKES_PIN) log('ignoring stakes:' + JSON.stringify(input.stakes) + ' — not one of low / normal / high / auto')
 // How many agents make the first review: 2 = one traces every requirement to code and a
-// test, the other hunts defects and runs the check, in parallel. 1 = one agent does both,
-// the default when the orchestrator wrote the slices: there is no spec whose requirements
-// could have got lost on the way, and a second reviewer is a third of a small run's cost.
-const REVIEW_LENSES = [1, 2].includes(Number(input.reviewLenses)) ? Number(input.reviewLenses) : (FROM === 'slices' ? 1 : 2)
+// test, the other hunts defects and runs the check, in parallel. 1 = one agent does both.
+// null = lensesFor() decides once the slices are known.
+const LENSES_PIN = [1, 2].includes(Number(input.reviewLenses)) ? Number(input.reviewLenses) : null
 // What the plan holds. 'contract' (default): requirements, interfaces, behaviours, tests
 // by name, wiring; no code bodies. 'code': the superpowers plan with complete code, what
 // every run before v2.0.0 did. Measured over 77 plans: the code in a plan was 1.2 to 1.4
@@ -170,16 +306,17 @@ const TRACK_DOCS_IN = typeof input.trackDocs === 'boolean' ? input.trackDocs : n
 // The agent type every lane runs as: a worker with the handful of tools the lanes use. The
 // default workflow agent starts with about 47,000 tokens of tool, skill and connector
 // listings, which every turn re-reads (18% of all spend over 117 runs); this one starts
-// with well under half of that and still gets the repo's CLAUDE.md. '' or false = the
+// with about half of that and still gets the repo's CLAUDE.md. '' or false = the
 // default agent. A type that is not installed stops the run at the probe with a message
 // that says so. It is never swapped silently: a resume replays only up to the first call
 // that failed, so a swallowed failure at the probe would make every resume pay for the
 // documents again.
 const AGENT_TYPE = input.agentType === false ? '' : String(input.agentType == null ? 'verified-build-worker' : input.agentType).trim()
-// Every model this run will use as a PRIMARY, in a stable order: what the probe phase
-// checks and what the estimate prices its probes at.
-const PRIMARY_MODELS = [...new Set([LIGHT, JUDGE, DOC_WRITER, DOC_JUDGE, PATCHER, CODE_JUDGE])]
-const EFFORT = ['low', 'medium', 'high', 'xhigh', 'max'].includes(input.effort) ? input.effort : 'high'
+// The models the front of the run is certain to use, in a stable order: what the probe
+// phase checks. Fable gets a probe of its own the moment auto wants it, or at the cost gate
+// when the caller named it for the code (fableLost): a pin added at that gate must not put a
+// new call at the front of the run, because a resume replays only the unchanged start.
+const PRIMARY_MODELS = [...new Set([LIGHT, JUDGE, DOC_WRITER, DOC_JUDGE])].filter((m) => m !== 'auto')
 // One trivial call per primary model before anything is spent. On an API-key (non-
 // subscription) account a model alias may be disabled for the organisation, and the
 // engine would otherwise discover that fifteen agents deep as a wall of nulls.
@@ -210,6 +347,96 @@ const CODER_FALLBACK = String(input.coderFallback || 'opus')
 const JUDGE_FALLBACK = String(input.judgeFallback || 'fable')
 
 // ===========================================================================
+// src/15-decide.js
+// ===========================================================================
+// ---------------------------------------------------------------------------
+// What THIS run decided: its stakes, and the one function every lane asks for its model
+// and effort. The tables and the rules behind them are in src/05-auto.js.
+// ---------------------------------------------------------------------------
+const AUTO = input.auto !== false
+// The strongest model auto may pick by itself. A model the caller names is not limited by it.
+const MAX_MODEL = ['opus', 'fable'].includes(input.maxModel) ? input.maxModel : 'fable'
+if (input.maxModel != null && MAX_MODEL !== input.maxModel) log('ignoring maxModel:' + JSON.stringify(input.maxModel) + ' — only "opus" or "fable"')
+
+if (!AUTO && (STAKES_PIN || input.maxModel != null)) log('ignoring stakes and maxModel: auto is off, so nothing reads them')
+
+// The caller's word on the stakes is final; without it Recon rates them and every later
+// agent that reads more may raise them.
+const stakes = { level: STAKES_PIN || 'normal', by: STAKES_PIN ? 'the caller' : '', why: '', raised: [] }
+
+function rateStakes(level, why, by) {
+  if (!AUTO || !STAKES.includes(level)) return
+  const said = { level: level, by: by, why: String(why || '').trim() }
+  if (STAKES_PIN) {
+    if (level !== STAKES_PIN) log('stakes stay ' + STAKES_PIN + ' (the caller\'s word); ' + by + ' would say ' + level + ': ' + said.why)
+    return
+  }
+  if (stakes.by && higher(STAKES, stakes.level, level) === stakes.level) return
+  if (stakes.by) stakes.raised.push({ from: stakes.level, to: level, by: by, why: said.why })
+  Object.assign(stakes, said)
+  log('stakes: ' + level + ' (' + by + (said.why ? ': ' + said.why : '') + ')')
+}
+
+const PIN_OF = { implement: CODER, patch: CODER, doc_write: DOC_WRITER, doc_review: DOC_JUDGE, doc_edit: DOC_JUDGE, trace: CODE_JUDGE, hunt: CODE_JUDGE }
+
+// The one place a lane gets its model and effort from. `key` is the slice's level for
+// implement, 'critical' when critical code is involved in a review or a patch, and the
+// run's stakes otherwise.
+function settingFor(job, key) {
+  const pinned = PIN_OF[job] && PIN_OF[job] !== 'auto' ? PIN_OF[job] : null
+  const k = key || stakes.level
+  const row = AUTO ? AUTO_TABLE[job][k] : fixedSetting(job, k)
+  return settle(row, { model: pinned, effort: EFFORT_PIN, ceiling: MAX_MODEL })
+}
+
+// The hunt and the re-review: the stakes decide first, then whether anything critical is
+// in the diff.
+function huntKey(levels) {
+  return stakes.level === 'high' ? 'high' : levels.includes('critical') ? 'critical' : stakes.level
+}
+
+// The next level up whose setting differs from this one's, or null when the pins leave
+// nothing stronger: under effort:'high' a standard and a critical slice run alike, and only
+// the model past critical is a step.
+function strongerThan(level) {
+  const now = settingFor('implement', level)
+  let up = level
+  while (up !== 'beyond') {
+    up = nextLevel(up)
+    const set = settingFor('implement', up)
+    if (set.model !== now.model || set.effort !== now.effort) return { level: up, ...set }
+  }
+  return null
+}
+
+// Slices handed back by their first agent: { slice, from, to, model, effort, why }.
+const escalations = []
+
+// What every early return and the final result say about the choices made. Safe to call at
+// any stage: before the slices exist it reports the stakes alone.
+function autoReport(slices) {
+  const pinned = {}
+  for (const [k, v] of Object.entries({ docWriter: DOC_WRITER, docJudge: DOC_JUDGE, coder: CODER, codeJudge: CODE_JUDGE })) if (v !== 'auto') pinned[k] = v
+  if (EFFORT_PIN) pinned.effort = EFFORT_PIN
+  if (STAKES_PIN) pinned.stakes = STAKES_PIN
+  if (LENSES_PIN) pinned.reviewLenses = LENSES_PIN
+  if (MAX_MODEL !== 'fable') pinned.maxModel = MAX_MODEL
+  return {
+    on: AUTO,
+    stakes: { level: stakes.level, by: stakes.by || 'nobody rated them', why: stakes.why, raised: stakes.raised },
+    slices: (slices || []).map((s) => {
+      const up = escalations.find((e) => e.slice === s.id)
+      return { id: s.id, title: s.title, level: levelOf(s.risk), why: s.risk_why || '', ...settingFor('implement', levelOf(s.risk)),
+        ...(s.raised_because ? { rated: s.rated, raised_because: s.raised_because } : {}),
+        ...(up ? { handed_back: up } : {}) }
+    }),
+    pinned: pinned,
+    // Every lane that ran, in order, with the model and effort its answer came from.
+    lanes: laneTimings.map((t) => t.label + ': ' + t.model + '/' + t.effort + (t.fallback_from ? ' (fallback from ' + t.fallback_from + ')' : '')),
+  }
+}
+
+// ===========================================================================
 // src/20-lanes.js
 // ===========================================================================
 // ---------------------------------------------------------------------------
@@ -224,6 +451,8 @@ const fallbacksUsed = []
 // phase table in the skill was reconstructed from transcripts by hand; this makes the
 // next run report it, so the question "which stage is slow" has an answer in the result.
 const laneTimings = []
+// What ran so far, as the estimate counts it: the profile row, the model and the effort.
+const spentLanes = []
 // The Workflow runtime forbids the wall clock in a script (a script must replay identically
 // on resume) and since 2026-09-12 rejects the script text statically before it runs. The
 // monotonic clock is the one it leaves; where the sandbox has none, a lane's seconds are
@@ -257,18 +486,23 @@ function typed(opts) {
 // parallel() a throw silently turned a whole implement group into null, and at top
 // level it aborted the run with no report. Every failure now lands in laneErrors and
 // the lane returns null, which every caller already handles.
+// `row` is the lane's row in the token profile; it is the engine's own and never reaches
+// agent().
 async function callAgent(prompt, opts) {
   const t0 = clock()
-  try { return await callAgentInner(prompt, opts) }
+  const { row, ...o } = opts || {}
+  // What the answer came from: the fallback, when that is what answered.
+  const ran = { model: o.model || null, effort: o.effort || null }
+  try { return await callAgentInner(prompt, o, ran) }
   finally {
-    const o = opts || {}
     const secs = elapsed(t0)
-    laneTimings.push({ label: o.label || 'agent', phase: o.phase || null, model: o.model || null, seconds: secs })
-    log((o.label || 'agent') + ': ' + (secs == null ? '?' : secs + 's') + ' (run at +' + (elapsed(RUN_T0) == null ? '?' : elapsed(RUN_T0) + 's') + ')')
+    if (row) spentLanes.push({ row: row, model: ran.model, effort: ran.effort })
+    laneTimings.push({ label: o.label || 'agent', phase: o.phase || null, ...ran, seconds: secs })
+    log((o.label || 'agent') + ' [' + (ran.model || '?') + '/' + (ran.effort || '?') + ']: ' + (secs == null ? '?' : secs + 's') + ' (run at +' + (elapsed(RUN_T0) == null ? '?' : elapsed(RUN_T0) + 's') + ')')
   }
 }
 
-async function callAgentInner(prompt, opts) {
+async function callAgentInner(prompt, opts, ran) {
   const o = typed(opts || {})
   const label = o.label || 'agent'
   let first = null
@@ -288,11 +522,16 @@ async function callAgentInner(prompt, opts) {
   }
   log(label + ': ' + (o.model || 'default') + ' ' + why + ' - retrying once on ' + fb)
   fallbacksUsed.push({ label: label, primary: o.model || null, fallback: fb })
+  // Auto makes up for a weaker model with effort here too, so the agent that takes over from
+  // Fable is not a weaker one than the Opus agent before it.
+  const again = AUTO && !EFFORT_PIN ? settle([o.model, o.effort], { model: fb }) : { model: fb, effort: o.effort }
   try {
-    const second = await agent(prompt, { ...o, model: fb, label: label + ':fb-' + fb })
+    const second = await agent(prompt, { ...o, ...again, label: label + ':fb-' + fb })
     if (second === null || second === undefined) {
       laneErrors.push({ label: label + ':fb-' + fb, model: fb, error: 'returned nothing (terminal API error, or skipped)' })
       log(label + ': the fallback on ' + fb + ' returned nothing too - lane lost')
+    } else {
+      Object.assign(ran, again, { fallback_from: o.model + '/' + o.effort })
     }
     return second === undefined ? null : second
   } catch (e) {
@@ -368,12 +607,29 @@ const QUESTION_ITEMS = {
   },
 }
 
-const RISK_ITEM = { type: 'string', enum: ['hard', 'routine'], description: 'Which model writes it. "routine" only when a competent engineer would get it right from the text alone: mechanical edits, configuration, copy, documentation, a new case of a pattern already in this repo. "hard" for everything else, and always for parsing or matching rules, concurrency, security or permissions, money, stored data and migrations, a public interface, code that must stay fast on large or hostile input, or a seam between components. In doubt, hard.' }
+// The words the ratings were measured with (src/05-auto.js). Changing them changes what a
+// level means, so the figures there stop holding.
+const LEVEL_RULE = [
+  'routine: mechanical, the text says exactly what to type: copy, configuration, a rename, one more case of a pattern already here.',
+  'standard: ordinary feature work with a clear description.',
+  'hard: interacting rules, states or orderings, hidden edge cases, existing behaviour that must not change.',
+  'critical: adversarial or unbounded input, concurrency, a security boundary, stored data that cannot be repaired.',
+]
+
+const RISK_ITEM = { type: 'string', enum: LEVELS, description: 'How likely a capable engineer is to get it wrong at the first try even with care; it decides which model writes it and how hard that model thinks. ' +
+  LEVEL_RULE.join(' ') + ' Judge the work, not its size or its importance. In doubt between two, the higher.' }
+
+const RISK_WHY_ITEM = { type: 'string', description: 'What makes it that level, in a few words: the thing that is easy to get wrong.' }
+
+const STAKES_ITEM = { type: 'string', enum: STAKES, description: 'What a mistake that ships would cost. high: it could lose or leak data, money or access, break an interface that people outside this repo already use, or do something a follow-up commit cannot undo; you must be able to NAME what would be lost. ' +
+  'low: nobody outside the team would notice, or it is put right in minutes. normal: everything else. A large, difficult or important task is not high for that reason alone.' }
+
+const STAKES_WHY_ITEM = { type: 'string', description: 'What exactly would be lost, broken or leaked, and how; for low, why nobody would notice.' }
 
 const RECON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['is_git_repo', 'head_sha', 'branch', 'is_trunk', 'dirty', 'ecosystem', 'verify_commands', 'has_executable_checks', 'today'],
+  required: ['is_git_repo', 'head_sha', 'branch', 'is_trunk', 'dirty', 'ecosystem', 'verify_commands', 'has_executable_checks', 'today', 'stakes', 'stakes_why'],
   properties: {
     is_git_repo: { type: 'boolean', description: 'True only if `git rev-parse --is-inside-work-tree` succeeded.' },
     head_sha: { type: 'string', description: 'Full sha from `git rev-parse HEAD`, or empty if there are no commits yet.' },
@@ -427,6 +683,8 @@ const RECON_SCHEMA = {
       },
     },
     owner_questions: QUESTION_ITEMS,
+    stakes: STAKES_ITEM,
+    stakes_why: STAKES_WHY_ITEM,
   },
 }
 
@@ -444,7 +702,7 @@ const PLAN_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['id', 'title', 'prompt', 'files', 'done_when', 'risk'],
+        required: ['id', 'title', 'prompt', 'files', 'done_when', 'risk', 'risk_why'],
         properties: {
           id: { type: 'string', description: 'Short stable id, e.g. s1' },
           title: { type: 'string' },
@@ -452,6 +710,8 @@ const PLAN_SCHEMA = {
           files: { type: 'array', items: { type: 'string' }, description: 'Every file this slice will create or modify. Repo-relative. Be complete: overlap here is what serialises slices.' },
           done_when: { type: 'string', description: 'The observable condition that means this slice is done.' },
           risk: RISK_ITEM,
+          risk_why: RISK_WHY_ITEM,
+          tasks: { type: 'array', items: { type: 'integer' }, description: 'The numbers of the plan\'s tasks this slice builds. Leave it out when no list of numbered tasks was given.' },
         },
       },
     },
@@ -480,6 +740,9 @@ const IMPL_SCHEMA = {
           checks_passed: { type: 'boolean' },
           deviations: { type: 'array', items: { type: 'string' }, description: 'Every place you built something other than what the slice or its plan section says, with the reason and the evidence. Empty when there is none.' },
           not_done: { type: 'array', items: { type: 'string' }, description: 'Every behaviour, test or file the slice asks for that is NOT in your commit, with why. Empty only after you checked each one against the diff.' },
+          blocked_by: { type: 'string', enum: ['too_hard', 'needs_decision', 'outside'], description: 'Only when status is partial or failed. too_hard: the slice is harder than its level and a stronger agent should take it. needs_decision: someone has to choose, or a contract between slices has to change. outside: a dependency, a service, a credential or a broken tree that no agent on this slice can put right.' },
+          handover: { type: 'string', description: 'With blocked_by too_hard: what you tried, what you ruled out and how you know, and where the difficulty is. The next agent starts from this.' },
+          least_sure: { type: 'string', description: 'The place in your change you are least sure of and what could be wrong there, as file:line and one or two sentences. The reviewers start there. Empty only if there is honestly none.' },
           notes: { type: 'string', description: 'Anything the reviewer must know, including files you touched outside your declared set and why.' },
         },
       },
@@ -573,7 +836,7 @@ const PATCH_SCHEMA = {
 const SPEC_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['path', 'slug', 'classification', 'title', 'summary', 'decisions', 'commit_sha'],
+  required: ['path', 'slug', 'classification', 'title', 'summary', 'decisions', 'stakes', 'stakes_why', 'commit_sha'],
   properties: {
     path: { type: 'string', description: 'Repo-relative path of the spec file you wrote and committed.' },
     slug: { type: 'string', description: 'The kebab-case slug used in the file name, e.g. armable-plans-one-predicate.' },
@@ -588,6 +851,8 @@ const SPEC_SCHEMA = {
         properties: { question: { type: 'string' }, decision: { type: 'string' }, why: { type: 'string' } },
       },
     },
+    stakes: STAKES_ITEM,
+    stakes_why: STAKES_WHY_ITEM,
     out_of_scope: { type: 'array', items: { type: 'string' }, description: 'Sub-projects or requirements deliberately left for a later spec.' },
     open_questions: QUESTION_ITEMS,
     commit_sha: { type: 'string' },
@@ -614,6 +879,7 @@ const DOC_REVIEW_SCHEMA = {
           id: { type: 'string', description: 'F1, F2, …' },
           severity: { type: 'string', enum: ['critical', 'major', 'minor'] },
           where: { type: 'string', description: 'The section, task or step the finding is about.' },
+          tasks: { type: 'array', items: { type: 'integer' }, description: 'In a plan review: the number of every task the finding is about (N of "### Task N"). It raises the level those tasks are built at. Empty for a finding about no task in particular.' },
           claim: { type: 'string', description: 'What is wrong, specifically.' },
           evidence: { type: 'string', description: 'What you ran or read that shows it: a command and its output, a file:line, a contradiction quoted from the document.' },
           fix: { type: 'string', description: 'What the document should say instead.' },
@@ -623,6 +889,8 @@ const DOC_REVIEW_SCHEMA = {
       },
     },
     recommendations: { type: 'array', items: { type: 'string' }, description: 'Advisory; never blocks.' },
+    stakes: STAKES_ITEM,
+    stakes_why: STAKES_WHY_ITEM,
     questions_for_owner: QUESTION_ITEMS,
     commit_sha: { type: 'string', description: 'The NEW commit that carries your edits to the document (fold-ins and the fold-in record), or, when your brief says the document is not committed, the file\'s sha256 after your last edit; empty only when there are no findings.' },
     document_diff_stat: { type: 'string', description: 'The output of `git show --stat <commit_sha> -- <the document>`, pasted verbatim; it must list the document. Empty only when there are no findings or the document is not committed.' },
@@ -687,7 +955,7 @@ const PLANDOC_SCHEMA = {
       type: 'array', minItems: 1,
       description: 'One entry per "### Task N" section, in order, as the file now stands.',
       items: {
-        type: 'object', additionalProperties: false, required: ['n', 'title', 'files', 'lines', 'covers', 'risk', 'done_when'],
+        type: 'object', additionalProperties: false, required: ['n', 'title', 'files', 'lines', 'covers', 'risk', 'risk_why', 'done_when'],
         properties: {
           n: { type: 'integer' },
           title: { type: 'string' },
@@ -695,10 +963,13 @@ const PLANDOC_SCHEMA = {
           lines: { type: 'string', description: 'The task section\'s line range in the plan file, e.g. "94-492", measured with grep -n after your last edit.' },
           covers: { type: 'array', items: { type: 'string' }, description: 'The ids of the requirements this task delivers.' },
           risk: RISK_ITEM,
+          risk_why: RISK_WHY_ITEM,
           done_when: { type: 'string', description: 'The observable condition that means this task is done.' },
         },
       },
     },
+    stakes: STAKES_ITEM,
+    stakes_why: STAKES_WHY_ITEM,
     global_constraints_lines: { type: 'string', description: 'Line range of the "## Global Constraints" section, e.g. "25-39".' },
     task_summary: { type: 'string', description: 'The brief every implementer and patcher gets in place of the spec: what the build is for and EVERY hard constraint, verbatim where the spec states one. A constraint left out here is one they may never see.' },
     shared_context: { type: 'string', description: 'What every implementer would otherwise rediscover: where things live, the helpers and fixtures to reuse (with paths), the repo guards that will trip, what not to touch.' },
@@ -731,6 +1002,15 @@ const DOCTRINE_TDD = "DOCTRINE (from the superpowers `test-driven-development` a
 const DOCTRINE_DEBUG = "DOCTRINE (from the superpowers `systematic-debugging` skill, plus TDD and verification):\n\nNO FIXES WITHOUT ROOT CAUSE INVESTIGATION FIRST. Phase 1, root cause: read the error and the finding's\nfailure_scenario completely; reproduce it (a failing test, or a one-off script if the repo has no test\nframework); check what changed recently (git log, git diff); in a multi-component path add evidence at\neach boundary and see WHERE it breaks; trace a bad value back to where it originates and fix at the\nsource, not the symptom. Phase 2, pattern: find working examples of the same shape in this codebase,\nread the reference completely, list every difference. Phase 3, hypothesis: state ONE specific hypothesis,\nmake the smallest change that tests it, one variable at a time; if it did not work form a new\nhypothesis rather than stacking fixes. Phase 4, implement: a failing test that reproduces the finding\nFIRST, then one fix at the root cause, no \"while I'm here\" improvements, no bundled refactoring; then\nverify \u2014 the new test passes, no other test broke, the scenario is actually resolved. If three fixes\nhave failed, stop: the pattern is architectural, report it as disputed-with-evidence rather than\nattempting a fourth. Under time pressure the process is faster than guessing, not slower.\n\nEvidence before claims, always: identify the command that proves the fix, run it in full, read the\noutput, and only then claim it. A regression test is proven by red-green: revert the fix and watch it\nfail, restore it and watch it pass.\n"
 const DOCTRINE_REVIEW_CALIBRATION = "CALIBRATION (from the superpowers code-reviewer template): categorise by ACTUAL severity \u2014 not\neverything is critical. Be specific (file:line, not vague), explain WHY each issue matters and how to\nfix it if not obvious, and give a clear verdict. Never say \"looks good\" without checking, never mark a\nnitpick critical, never report on code you did not read, never be vague (\"improve error handling\"). If a\ndeviation from the plan looks intentional, say so as a deviation rather than a defect; if the plan\nitself is wrong, say that. Your review is read-only on this checkout: never mutate the working tree,\nthe index, HEAD or branch state; if you need another revision, use a separate `git worktree` in a\ntemporary directory. Do the whole review yourself: never spawn a subagent to review part of it.\n"
 const DOCTRINE_RECEIVING = "DOCTRINE FOR FOLDING IN A REVIEW (from the superpowers `receiving-code-review` skill):\n\nReview feedback needs technical evaluation, not performance. For each finding: READ it completely;\nrestate the requirement in your own words; VERIFY it against the document and the codebase; EVALUATE\nwhether it is right for THIS repo; then RESPOND \u2014 fold it in, or refute it with technical reasoning and\nconcrete evidence (a command you ran, a line you read). Never fold in a finding you have not verified;\nnever refuse one merely because it is inconvenient. Push back when the finding breaks something that\nexists, lacks context the document states, violates YAGNI, or contradicts a decision the owner already\nrecorded \u2014 and in that last case leave the owner's decision standing and say why. Fold in one finding at\na time; keep the document consistent after each (a change in one section usually has echoes in the\nFile map, the overlap table, the self-review and the tests). No gratitude, no \"you're absolutely\nright\": state what changed. Record the disposition of every finding, folded or refuted, in a fold-in\nsection at the end of the document.\n"
+// The line every task of a plan carries, in either style: the plan index copies the level
+// from the file, so a level only the writer's answer held would be made up on the way.
+const RISK_LINE = [
+  '- **Risk:** the level the task is built at, and what makes it so in a few words. It decides which model writes the',
+  '  task and how hard it thinks. How likely is a capable engineer to get it wrong at the first try, even with care?',
+  ...LEVEL_RULE.map((l) => '    - ' + l),
+  '  Judge the work, not its size or importance; in doubt between two, the higher. Use the whole scale: over 681 past',
+  '  slices it came out as about 1 in 12 routine, 1 in 3 standard, 4 in 10 hard and 1 in 6 critical.',
+]
 // The contract plan (v2.0.0). Written for this engine, not a quotation: the ledger, the
 // locked decisions and the wiring line follow get-shit-done's planner and plan checker
 // (MIT, see LICENSE.md), the header and the task shape follow writing-plans.
@@ -769,7 +1049,7 @@ const DOCTRINE_CONTRACT = [
   '',
   '### Task N: <name>, one section per task, each with ALL of these:',
   '- **Delivers:** the requirement ids.',
-  '- **Risk:** hard or routine, and why in a few words.',
+  ...RISK_LINE,
   '- **Files:** create / modify with line ranges measured on the CURRENT tree (`grep -n`, `sed -n`), tests and',
   '  documents included.',
   '- **Interfaces:** consumes (exact signatures from earlier tasks or existing code, with file:line) and produces',
@@ -947,8 +1227,8 @@ function sliceArgErrors(raw, max) {
     if (!Array.isArray(s.files) || s.files.some((f) => typeof f !== 'string' || !f.trim())) {
       out.push(at + (id ? ' (' + id + ')' : '') + ' needs files: an array of repo-relative path strings (empty is allowed and means an unknown footprint)')
     }
-    if (s.risk != null && s.risk !== 'hard' && s.risk !== 'routine') {
-      out.push(at + (id ? ' (' + id + ')' : '') + ' has risk ' + JSON.stringify(s.risk) + ': only "hard" or "routine" (leave it out and the slice counts as hard)')
+    if (s.risk != null && !LEVELS.includes(s.risk)) {
+      out.push(at + (id ? ' (' + id + ')' : '') + ' has risk ' + JSON.stringify(s.risk) + ': only ' + LEVELS.map((l) => '"' + l + '"').join(', ') + ' (leave it out and the slice counts as hard)')
     }
   })
   return out
@@ -968,7 +1248,9 @@ function requirementGaps(requirements, tasks) {
 
 // One task is one slice, so the engine makes the slices itself: the slicer lane was an
 // agent paid to copy the plan's own task list. The prompt is a pointer, never a paste.
-function slicesFromPlan(doc, planPath, specPath) {
+// `levels`: { <task number>: taskLevel(...) } after the plan's review; without an entry the
+// task's own rating stands.
+function slicesFromPlan(doc, planPath, specPath, levels) {
   const constraints = doc.global_constraints_lines ? ' (lines ' + doc.global_constraints_lines + ')' : ''
   return (doc.tasks || []).map((t) => ({
     id: 't' + t.n,
@@ -981,7 +1263,9 @@ function slicesFromPlan(doc, planPath, specPath) {
         : ''),
     files: (t.files || []).map(String),
     done_when: String(t.done_when || '').trim() || 'every Behaviour line of the task has a passing test and the check passes',
-    risk: t.risk === 'routine' ? 'routine' : 'hard',
+    risk: levelOf(((levels || {})[t.n] || {}).level || t.risk),
+    risk_why: String(t.risk_why || '').trim(),
+    ...((levels || {})[t.n] && levels[t.n].raised_because ? { rated: levels[t.n].rated, raised_because: levels[t.n].raised_because } : {}),
     covers: (t.covers || []).map(String),
   }))
 }
@@ -1075,18 +1359,53 @@ function chunk(list, size) {
   return out
 }
 
+// Which slices a finding is about: the ones that deliver the requirement it names, else the
+// ones that declared its file. Empty when nothing matches (a file no slice declared).
+function slicesOfFinding(f, slices) {
+  const key = (x) => String(x == null ? '' : x).trim().toLowerCase()
+  const byRequirement = f.requirement ? (slices || []).filter((s) => (s.covers || []).some((c) => key(c) === key(f.requirement))) : []
+  if (byRequirement.length) return byRequirement
+  const files = f.file ? [f.file] : f.files || []
+  return (slices || []).filter((s) => (s.files || []).some((d) => files.some((x) => pathsOverlap(normPath(x), normPath(d)))))
+}
+
+// Is critical code involved? Asked of the requirement AND of the file, because a finding can
+// name a routine slice's requirement and sit in a critical slice's file.
+function touchesCritical(f, slices) {
+  return [...slicesOfFinding(f, slices), ...slicesOfFinding({ ...f, requirement: '' }, slices)].some((s) => levelOf(s.risk) === 'critical')
+}
+
+// Findings, hand-backs and slices per level: what says whether a level is set right. A
+// finding that fits several slices is shared out between them.
+function metricsByLevel(slices, findings, escalations) {
+  const out = {}
+  for (const s of slices || []) {
+    const l = out[levelOf(s.risk)] = out[levelOf(s.risk)] || { slices: 0, blocking: 0, handed_back: 0 }
+    l.slices++
+    if ((escalations || []).some((e) => e.slice === s.id)) l.handed_back++
+  }
+  let unmatched = 0
+  for (const f of findings || []) {
+    const hit = slicesOfFinding(f, slices)
+    if (!hit.length) unmatched++
+    for (const s of hit) out[levelOf(s.risk)].blocking += 1 / hit.length
+  }
+  for (const l of Object.values(out)) l.blocking = +l.blocking.toFixed(2)
+  return { levels: out, blocking_without_a_slice: unmatched }
+}
+
 // The figures the next tuning argument needs, from the run's own record: how many
 // blocking (critical or major) findings the first review raised per slice, and what a
 // patch round left behind. `after_patch_new` is what the re-review raised that no earlier
 // finding covers: caused by a patch, or missed the first time.
-function runMetrics(slices, firstReview, finalReview, rounds) {
+function runMetrics(slices, firstReview, finalReview, rounds, escalations) {
   const blocking = (rev) => ((rev && rev.findings) || []).filter((f) => f.severity === 'critical' || f.severity === 'major')
   const first = blocking(firstReview)
   const last = (rounds || []).length ? blocking(finalReview) : []
   const n = (slices || []).length
   return {
     slices: n,
-    hard_slices: (slices || []).filter((s) => s.risk !== 'routine').length,
+    by_level: metricsByLevel(slices, first, escalations),
     first_review_blocking: first.length,
     first_review_blocking_per_slice: n ? +(first.length / n).toFixed(2) : null,
     requirement_gaps: ((firstReview && firstReview.coverage) || []).filter((c) => c.status === 'partial' || c.status === 'missing').length,
@@ -1220,6 +1539,13 @@ function namespaced(stage, qs) {
   return out
 }
 
+// A commit (or sha256) other than the one before it; short and long forms of one are the same.
+function changedSha(sha, prior) {
+  const s = String(sha || '').trim()
+  const p = String(prior || '').trim()
+  return Boolean(s) && !(p && (s.startsWith(p) || p.startsWith(s)))
+}
+
 // A finding is folded in when the document changed, not when a reviewer says so. Every
 // finding leaves at least a row in the fold-in record, so a review with findings must
 // report a NEW commit (not the writer's, not the previous round's) whose `git show --stat`
@@ -1231,7 +1557,7 @@ function docEditUnproven(findingCount, sha, stat, docPath, priorSha, tracked) {
   const s = String(sha || '').trim()
   const p = String(priorSha || '').trim()
   if (!s) return tracked === false ? 'reported no sha256 of the document' : 'reported no commit'
-  if (p && (s.startsWith(p) || p.startsWith(s))) {
+  if (!changedSha(s, p)) {
     return tracked === false ? 'reported the document\'s previous sha256 (' + s.slice(0, 8) + '): the file did not change'
       : 'reported the previous commit on the document (' + s.slice(0, 8) + '), not a new one'
   }
@@ -1275,64 +1601,87 @@ function statListsDoc(stat, docPath) {
 // ---------------------------------------------------------------------------
 // Token profile per agent, in MILLIONS of tokens: cache reads, cache writes, output.
 // Means over 1,848 agents of 117 runs on four repos (20 Nov to 22 Dec 2026), taken from
-// each agent's transcript. Every one of those agents ran as the default workflow agent
-// and read plans that held the code, so: rows marked measured:false are lanes whose job
-// changed in v2.0.0, set from the closest lane that was measured (named on the row), and
-// the worker agent's smaller start is NOT in any row, which makes the estimate high
-// rather than low.
+// each agent's transcript. Every one of those agents ran at effort high, as the default
+// workflow agent, and read plans that held the code. So a line is `measured` only when its
+// row names the model it runs on, its effort is high and its job did not change in v2.0.0;
+// the rest are set from the closest lane that was measured. The worker agent's smaller
+// start is in no row but the probe's, which makes the estimate high rather than low.
 // ---------------------------------------------------------------------------
 const CONTRACT = PLAN_STYLE === 'contract'
 // What a document review takes depends on who does it: on the same specs Fable wrote more
 // than twice what Opus did (27 and 7 reviews).
-const SPEC_REVIEW_TOKENS = DOC_JUDGE === 'fable' ? { cache: 18.0, write: 0.36, out: 0.120 } : { cache: 9.7, write: 0.21, out: 0.053 }
-const CODE_PLAN_REVIEW_TOKENS = DOC_JUDGE === 'fable' ? { cache: 23.4, write: 0.44, out: 0.119 } : { cache: 18.2, write: 0.42, out: 0.075 }
-// Per slice: the 99 implementers that had no plan, and the 582 that had one with code.
-const IMPLEMENT_TOKENS = CONTRACT || FROM === 'slices' ? { cache: 3.3, write: 0.136, out: 0.027 } : { cache: 1.2, write: 0.111, out: 0.008 }
+const SPEC_REVIEW_ROW = { cache: 9.7, write: 0.21, out: 0.053, on: ['opus', 'fable'], fable: { cache: 18.0, write: 0.36, out: 0.120 } }
+const CODE_PLAN_REVIEW_ROW = { cache: 18.2, write: 0.42, out: 0.075, on: ['opus', 'fable'], fable: { cache: 23.4, write: 0.44, out: 0.119 } }
+// Per slice: the 99 implementers that had no plan, and the 582 that had one with code. All
+// of them were on Sonnet.
+const IMPLEMENT_ROW = { ...(CONTRACT || FROM === 'slices' ? { cache: 3.3, write: 0.136, out: 0.027 } : { cache: 1.2, write: 0.111, out: 0.008 }), on: ['sonnet'] }
 const PROFILE = {
-  probe: { model: LIGHT, cache: 0, write: 0.047, out: 0.0001, measured: true },            // per model probed
-  recon: { model: LIGHT, cache: 0.55, write: 0.085, out: 0.008, measured: true },
-  spec: { model: DOC_WRITER, cache: 9.1, write: 0.36, out: 0.097, measured: true },
-  doc_review: { model: DOC_JUDGE, ...SPEC_REVIEW_TOKENS, measured: true },
+  probe: { cache: 0, write: AGENT_TYPE ? 0.0233 : 0.047, out: 0.0001, on: ['sonnet', 'opus', 'fable'], any_effort: true },   // per model probed
+  recon: { cache: 0.55, write: 0.085, out: 0.008, on: ['sonnet'] },
+  spec: { cache: 9.1, write: 0.36, out: 0.097, on: ['opus'] },
+  doc_review: SPEC_REVIEW_ROW,
   // A contract: the spec writer's row, its cache reads up by a third for the wider read.
-  plan_doc: { model: DOC_WRITER, ...(CONTRACT ? { cache: 12.0, write: 0.40, out: 0.100 } : { cache: 49.3, write: 0.91, out: 0.239 }), measured: !CONTRACT },
-  plan_review: { model: DOC_JUDGE, ...(CONTRACT ? SPEC_REVIEW_TOKENS : CODE_PLAN_REVIEW_TOKENS), measured: !CONTRACT },
-  answers: { model: DOC_JUDGE, cache: 2.2, write: 0.145, out: 0.032, measured: true },
-  plan_index: { model: LIGHT, cache: 0.12, write: 0.059, out: 0.002, measured: true },
-  slice: { model: JUDGE, cache: 0.58, write: 0.096, out: 0.019, measured: true },
-  // Every measured implementer was on Sonnet, so the row on any other model is an assumption.
-  implement_routine: { model: coderFor({ risk: 'routine' }), ...IMPLEMENT_TOKENS, measured: coderFor({ risk: 'routine' }) === LIGHT },
-  implement_hard: { model: coderFor({ risk: 'hard' }), ...IMPLEMENT_TOKENS, measured: coderFor({ risk: 'hard' }) === LIGHT },
-  review: { model: CODE_JUDGE, cache: 5.1, write: 0.20, out: 0.029, measured: CODE_JUDGE === JUDGE },   // per review pass
-  patch: { model: PATCHER, cache: 1.1, write: 0.087, out: 0.012, measured: false },         // per patched finding; was one Sonnet agent each
+  plan_doc: CONTRACT ? { cache: 12.0, write: 0.40, out: 0.100, on: [] } : { cache: 49.3, write: 0.91, out: 0.239, on: ['sonnet', 'opus'] },
+  plan_review: CONTRACT ? { ...SPEC_REVIEW_ROW, on: [] } : CODE_PLAN_REVIEW_ROW,
+  answers: { cache: 2.2, write: 0.145, out: 0.032, on: ['opus'] },
+  plan_index: { cache: 0.12, write: 0.059, out: 0.002, on: ['sonnet'], any_effort: true },
+  slice: { cache: 0.58, write: 0.096, out: 0.019, on: ['opus'] },
+  implement: IMPLEMENT_ROW,
+  review: { cache: 5.1, write: 0.20, out: 0.029, on: ['opus'] },   // per review pass
+  patch: { cache: 1.1, write: 0.087, out: 0.012, on: [] },         // per patched finding; was one Sonnet agent each
 }
+
+// Tokens at an effort level against the same work at high. No run here was ever measured
+// at another level: these are the middle of what Anthropic published for Opus 5, Fable 5
+// and Fable 5.1 on 70 terminal tasks (medium 0.60 to 0.76 of high, xhigh 1.14 to 1.31).
+const EFFORT_TOKENS = { low: 0.5, medium: 0.7, high: 1, xhigh: 1.25, max: 1.6 }
+
+// What a slice costs against the average one, by its level: between the figures for the 681
+// slices as rated from their text (0.57 / 0.76 / 0.97 / 1.82) and with the plan review's
+// raises on top (0.67 / 0.72 / 0.93 / 1.43), since a run builds at the raised level.
+const LEVEL_SIZE = { routine: 0.6, standard: 0.75, hard: 0.95, critical: 1.5 }
 
 function priceOf(prices, model) {
   return prices[model] || prices.opus
 }
 
-function lineCost(row, prices, n) {
-  const p = priceOf(prices, row.model)
-  const usd = n * (row.cache * p.cache_read + row.write * p.cache_write + row.out * p.out)
-  return { agents: n, model: row.model, measured: row.measured,
-    cache_mtok: +(n * row.cache).toFixed(1), write_mtok: +(n * row.write).toFixed(2), out_mtok: +(n * row.out).toFixed(3),
+// One line of the estimate: `lane` is { row, model, effort, n, size? }.
+function lineCost(row, prices, lane) {
+  const p = priceOf(prices, lane.model)
+  const t = row[lane.model] && typeof row[lane.model] === 'object' ? row[lane.model] : row
+  const k = lane.n * (lane.size || 1) * (row.any_effort ? 1 : EFFORT_TOKENS[lane.effort] || 1)
+  const usd = k * (t.cache * p.cache_read + t.write * p.cache_write + t.out * p.out)
+  return { agents: lane.n, model: lane.model, effort: lane.effort,
+    measured: (row.on || []).includes(lane.model) && (row.any_effort === true || lane.effort === 'high'),
+    cache_mtok: +(k * t.cache).toFixed(1), write_mtok: +(k * t.write).toFixed(2), out_mtok: +(k * t.out).toFixed(3),
     usd: +usd.toFixed(2) }
 }
 
+// Lanes of one row, model, effort and size become one line. A row that ran in two ways gets
+// one line each, the second named with its model and effort.
 function estimateRun(profile, prices, spent, ahead) {
-  // spent / ahead: { <profile key>: count }. Returns the breakdown and the totals.
   const lines = {}
-  let spentUsd = 0
-  let aheadUsd = 0
+  const total = { done: 0, ahead: 0 }
   let assumed = 0
-  for (const [k, n] of Object.entries(spent)) {
-    if (!n || !profile[k]) continue
-    const l = lineCost(profile[k], prices, n); lines['done:' + k] = l; spentUsd += l.usd; if (!l.measured) assumed += l.usd
+  for (const [when, lanes] of [['done', spent], ['ahead', ahead]]) {
+    const merged = new Map()
+    for (const l of lanes || []) {
+      if (!l || !profile[l.row] || !(l.n === undefined || l.n > 0)) continue
+      const id = [l.row, l.name, l.model, l.effort, l.size].join('|')
+      const at = merged.get(id)
+      if (at) at.n += l.n || 1
+      else merged.set(id, { ...l, n: l.n || 1 })
+    }
+    for (const l of merged.values()) {
+      const line = lineCost(profile[l.row], prices, l)
+      let key = when + ':' + (l.name || l.row)
+      if (lines[key]) key += ' (' + l.model + '/' + l.effort + ')'
+      lines[key] = line
+      total[when] += line.usd
+      if (!line.measured) assumed += line.usd
+    }
   }
-  for (const [k, n] of Object.entries(ahead)) {
-    if (!n || !profile[k]) continue
-    const l = lineCost(profile[k], prices, n); lines['ahead:' + k] = l; aheadUsd += l.usd; if (!l.measured) assumed += l.usd
-  }
-  return { lines, spent_usd: +spentUsd.toFixed(2), ahead_usd: +aheadUsd.toFixed(2), assumed_usd: +assumed.toFixed(2) }
+  return { lines, spent_usd: +total.done.toFixed(2), ahead_usd: +total.ahead.toFixed(2), assumed_usd: +assumed.toFixed(2) }
 }
 
 // ===========================================================================
@@ -1381,10 +1730,45 @@ if (PROBE_MODELS) {
       probes: Object.fromEntries(probeModels.map((m, i) => [m, probes[i]])),
     }
   }
+  spentLanes.push(...probeModels.map((m) => ({ row: 'probe', model: m, effort: 'low' })))
   const declined = probeModels.filter((m, i) => probes[i].ok !== true)
   log('probe: ' + probeModels.join(' and ') + ' answered' + (declined.length
     ? ' (' + declined.join(' and ') + ' answered ok:false — read the probe as conflicting with the relayed request; an answer is the proof, so the run goes on)'
     : ''))
+}
+
+// Fable is probed when auto first wants it for a lane, not before: most runs never do. An
+// account without it must not find out inside that lane. The lane would fall back to Opus,
+// but a resume replays only up to the first call that failed, so every later pause would
+// pay for that lane and all after it again. So the run stops here, before the lane, and
+// says how to go on. Returns the early-return object, or null when Fable answers or the
+// lane does not want it.
+let fableStop = null
+let fableAsked = !PROBE_MODELS || PRIMARY_MODELS.includes('fable')
+async function fableLost(job, key) {
+  if (settingFor(job, key).model !== 'fable') return null
+  if (fableAsked) return fableStop
+  fableAsked = true
+  const p = await agent(PROBE_PROMPT, typed({ label: 'probe:fable', phase: 'Probe', model: 'fable', effort: 'low', schema: PROBE_SCHEMA }))
+    .catch((e) => ({ error: String(e.message || e).slice(0, 160) }))
+  spentLanes.push({ row: 'probe', model: 'fable', effort: 'low' })
+  if (probeAnswered(p)) return null
+  log('PROBE FAILED — fable: ' + ((p && p.error) || 'returned nothing'))
+  const lanes = { doc_review: 'the document reviews', hunt: 'the defect hunt', trace: 'the reviews of the diff', implement: 'the implementers', patch: 'the patchers' }[job]
+  const said = (p && p.error) || 'it returned nothing'
+  fableStop = {
+    ok: false,
+    stage: 'probe',
+    error: (PIN_OF[job] === 'fable'
+      ? 'the caller named fable for ' + lanes + ', and this session cannot use it: ' + said + '. Relaunch with the SAME script and resumeFromRunId, without that pin and with maxModel:\'opus\''
+      : 'the stakes of this run are high' + (stakes.why ? ' (' + stakes.why + ')' : '') + ', so auto wants Fable for ' + lanes + ', and this session cannot use it: ' + said +
+        '. Relaunch with the SAME script, resumeFromRunId and args identical plus maxModel:\'opus\'; Opus then does those lanes at xhigh') +
+      '. Everything so far replays from cache.',
+    auto: autoReport(),
+    recon: recon,
+    documents: documentsReport(),
+  }
+  return fableStop
 }
 
 // Every ecosystem names its own verification differently, and the repo — not
@@ -1492,8 +1876,13 @@ const recon = await callAgent(
         '   what the idea already states, and never ask what a careful colleague would decide alone.',
       ].join('\n')
       : ''),
+    '',
+    'LAST. THE STAKES. What would a mistake in this task cost if it shipped? Rate it in `stakes` after you have seen where',
+    'the task lands, and say in `stakes_why` what exactly would be lost, leaked or broken. It decides how strong the',
+    'reviewers of this run are. High needs a loss you can name: stored data rewritten or deleted, money charged wrongly,',
+    'access given or taken, an interface outside users already rely on, a step nobody can undo.',
   ].join('\n'),
-  { label: 'recon', phase: 'Recon', model: LIGHT, effort: EFFORT, schema: RECON_SCHEMA }
+  { label: 'recon', phase: 'Recon', model: LIGHT, effort: EFFORT_PIN || 'high', row: 'recon', schema: RECON_SCHEMA }
 )
 
 if (!recon) {
@@ -1532,6 +1921,8 @@ if (recon.is_trunk === true && !ALLOW_TRUNK) {
     recon: recon,
   }
 }
+
+rateStakes(recon.stakes, recon.stakes_why, 'recon')
 
 const BASE = String(recon.head_sha).trim()
 const CHECK_CMD = TEST_CMD || String(recon.primary_check_cmd || '').trim()
@@ -1592,6 +1983,8 @@ let SPEC_PATH = SPEC_PATH_IN || (FROM === 'spec' && looksLikePath(TASK) ? TASK.t
 let PLAN_PATH = PLAN_PATH_IN || (FROM === 'plan' && looksLikePath(TASK) ? TASK.trim() : '')
 let planDoc = null
 let planReindexed = false
+// The tasks as the plan writer rated them, before any review touched the file.
+let writerTasks = []
 
 // The runtime phase a document lane reports under.
 function docPhase(kind) {
@@ -1664,7 +2057,7 @@ async function applyAnswers(stage, docPath, questions) {
       '  "Decisions taken by the owner" (question, decision, date ' + TODAY + ').',
       '- ' + DOC_SAVE_RULES,
     ].join('\n'),
-    { label: stage + '-answers', phase: docPhase(stage), model: DOC_JUDGE, effort: EFFORT, schema: FOLD_SCHEMA }
+    { label: stage + '-answers', phase: docPhase(stage), ...settingFor('doc_edit'), row: 'answers', schema: FOLD_SCHEMA }
   )
   // The owner's answer goes on the record only once an author has written it into the
   // document; an author that returned nothing leaves "pending owner" in the text, and
@@ -1688,6 +2081,7 @@ function answersLost(stage, docPath) {
 function docLaneLost(kind, rounds) {
   const lost = rounds.find((r) => r.lost)
   if (!lost) return null
+  if (lost.lost === 'fable') return { ...fableStop, documents: documentsReport() }
   const what = lost.why
     ? 'the ' + kind + ' review of round ' + lost.round + ' never reached the document: ' + lost.why + '; '
     : 'the ' + kind + ' ' + lost.lost + ' of round ' + lost.round + ' returned nothing after its fallback; '
@@ -1696,12 +2090,23 @@ function docLaneLost(kind, rounds) {
     recon, documents: documentsReport(), lane_errors: laneErrors }
 }
 
+// What a plan reviewer does with the levels. A raise is a finding so that it goes through the
+// same proof of edit as the rest; `minor`, so that it does not count as a problem in the task.
+const RISK_CHECK = [
+  '- Risk. The level on a task\'s Risk line decides which model writes it and how hard it thinks. Raise one that is',
+  '  too low, on that line, with the reason; leave one that is too high. A level you raise is a finding of its own, `minor`.',
+  '  Give every finding the numbers of its tasks in `tasks`, as the file has them when you are done: a task you found',
+  '  serious problems in is built at a higher level.',
+]
+
 async function reviewAndFold(kind, docPath, extra, writerSha) {
   // kind: 'spec' | 'plan'. Returns the list of {review, fold, edit} rounds; `fold` is derived
   // from the same agent's dispositions so the consumers keep their shape.
   const out = []
   let priorSha = String(writerSha || '')
   for (let r = 1; r <= DOC_ROUNDS; r++) {
+    // Asked before every round: the round before this one may have raised the stakes.
+    if (await fableLost('doc_review')) { out.push({ round: r, review: null, fold: null, lost: 'fable' }); break }
     phase(docPhase(kind))
     const review = await callAgent(
       [
@@ -1753,7 +2158,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
               '- What it will also trip. Grep the tests, guard scripts, golden files, counts and documents for what each task',
               '  changes. One that no task names will fail the check after everything is built.',
               '- Order and files. Does each task\'s "consumes" exist by then? Is every file two tasks touch in the overlap list?',
-              '- Risk. A task marked routine is written by a smaller model: is it really mechanical?',
+              ...RISK_CHECK,
               '- Code bodies in the plan are a finding: replace them by the behaviour they stood for.',
               'Do NOT run the test suite, build a task in a scratch copy or write its code to see whether it works: the engineer',
               'does that next. The smallest probe that settles one fact is fine.',
@@ -1779,6 +2184,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
               '  its findings were ones the implementers would have hit in their own red-green cycle.)',
               '- Task decomposition: clear boundaries; steps actionable; a test cycle per task.',
               '- Sequencing: tasks in an order where each one\'s Consumes already exists.',
+              ...RISK_CHECK,
               'Calibration: flag only what would cause an implementer to build the wrong thing or get stuck.',
             ].join('\n')),
         '',
@@ -1787,6 +2193,9 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
         '- Every finding carries EVIDENCE: the command you ran and what it printed, the file:line you read, the',
         '  two sentences that contradict each other. Under uncertainty, raise it — you will verify it yourself',
         '  in Part 2 before it changes anything; a false negative costs a build.',
+        '- STAKES. Rate in `stakes` what a mistake in this work would cost if it shipped, now that you have read it all, and',
+        '  say in `stakes_why` what exactly would be lost. Only a loss you can name makes it high.' + (AUTO && !STAKES_PIN
+          ? ' The run is rated `' + stakes.level + '`\n  so far' + (stakes.why ? ' (' + stakes.why + ')' : '') + '; your rating can raise that, not lower it.' : ''),
         '- status "approved" ONLY if you read the whole document and found nothing meeting that bar; then Part 2',
         '  and Part 3 are empty, and commit_sha and document_diff_stat are empty.',
         '- A decision the document took that the OWNER should make (money, risk, data, ownership, a reversal',
@@ -1810,6 +2219,10 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
         '  line ranges (re-measure them), test names. No placeholders may appear as a result of a fold-in.',
         '- Fix only what a finding names. A fold-in is not a rewrite: do not restructure, re-scope or polish',
         '  sections no finding touches.',
+        ...(kind === 'plan' ? [
+          '- Never renumber a task: its number is its name in your findings and in the build. A task you add takes the next',
+          '  free number and stands in the file where it has to run; tasks that share files run in the order of the file.',
+        ] : []),
         '- Append a "## Fold-in record (review round ' + r + ')" section: a table of every finding id, severity,',
         '  disposition (folded / withdrawn) and what changed or why not.',
         '- ' + DOC_SAVE_RULES + (TRACK_DOCS ? ' Report the commit in commit_sha.' : ''),
@@ -1824,9 +2237,10 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
             'unchanged file gets an editor sent after it, and if that fails too the run stops before anything is built.'),
         (r > 1 ? '\nThis is review round ' + r + '; the fold-in of round ' + (r - 1) + ' is already in the file.' : ''),
       ].join('\n'),
-      { label: kind + '-review:r' + r, phase: docPhase(kind), model: DOC_JUDGE, effort: EFFORT, schema: DOC_REVIEW_SCHEMA }
+      { label: kind + '-review:r' + r, phase: docPhase(kind), ...settingFor('doc_review'), row: kind === 'spec' ? 'doc_review' : 'plan_review', schema: DOC_REVIEW_SCHEMA }
     )
     if (!review) { out.push({ round: r, review: null, fold: null, lost: 'reviewer' }); break }
+    rateStakes(review.stakes, review.stakes_why, 'the ' + kind + ' reviewer')
     const findings = Array.isArray(review.findings) ? review.findings : []
     const folded = findings.filter((f) => f.disposition === 'folded')
     const withdrawn = findings.filter((f) => f.disposition !== 'folded')
@@ -1856,7 +2270,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
               '  it must list the document.'
             : '- Leave `document_diff_stat` empty.'),
         ].join('\n'),
-        { label: kind + '-edit:r' + r, phase: docPhase(kind), model: DOC_JUDGE, effort: EFFORT, schema: EDIT_SCHEMA }
+        { label: kind + '-edit:r' + r, phase: docPhase(kind), ...settingFor('doc_edit'), row: 'doc_review', schema: EDIT_SCHEMA }
       )
       const still = edit ? docEditUnproven(findings.length, edit.commit_sha, edit.document_diff_stat, docPath, priorSha, TRACK_DOCS) : 'returned nothing after its fallback'
       if (still) {
@@ -1981,11 +2395,14 @@ if (FROM === 'idea') {
       '  complete either way. The run will pause and ask the owner. Everything below that bar, decide.',
       '  A question the owner has already answered above is settled: never raise it again.',
       OWNER_NOT_ASKED_NOTE,
+      '- Rate the `stakes` of what you designed: what a mistake in it would cost if it shipped. High needs a loss you can',
+      '  name; it puts stronger reviewers on everything after you.',
       '- ' + DOC_SAVE_RULES,
     ].join('\n'),
-    { label: 'spec', phase: 'Spec', model: DOC_WRITER, effort: EFFORT, schema: SPEC_SCHEMA }
+    { label: 'spec', phase: 'Spec', ...settingFor('doc_write'), row: 'spec', schema: SPEC_SCHEMA }
   )
   if (!spec) return { ok: false, stage: 'spec', error: 'the spec writer returned nothing', recon }
+  rateStakes(spec.stakes, spec.stakes_why, 'the spec writer')
   SPEC_PATH = spec.path
   documents.spec = spec
   documents.decisions.push(...(spec.decisions || []).map((d) => ({ stage: 'spec', ...d })))
@@ -2034,11 +2451,13 @@ if (FROM === 'idea' || FROM === 'spec') {
       (PLAN_STYLE === 'contract'
         ? '  Constraints, the spec sections its requirements name, and the `task_summary` and `shared_context` you return.\n' +
           '  At most ' + MAX_SLICES + ' tasks.\n' +
-          '- A task you mark routine is written by a smaller, faster model than a hard one.'
+          '- The risk level you give a task decides which model writes it and how hard it thinks. Too low costs a review round,\n' +
+          '  too high costs tokens.'
         : '  Constraints and a short shared context. So a task must be complete in itself: files with measured\n' +
           '  line ranges, exact Consumes/Produces, the failing test as real code, the implementation as real code,\n' +
           '  the exact commands, the commit message. At most ' + MAX_SLICES + ' tasks. The plan also carries a\n' +
-          '  "## Requirements" table: id, requirement, where in the spec, task.'),
+          '  "## Requirements" table: id, requirement, where in the spec, task.\n' +
+          '- Under its heading every task also carries this line:\n' + RISK_LINE.map((l) => '  ' + l).join('\n')),
       '- Tasks that touch a common file run one after another. Keep such chains at four or fewer; merge',
       '  where a chain would be longer. Prefer tasks that are file-disjoint.',
       '- Two reviewers who did not write the code then attack the whole diff: one traces every requirement in the',
@@ -2061,9 +2480,11 @@ if (FROM === 'idea' || FROM === 'spec') {
       '  and asks. Everything below that bar, decide and record.',
       OWNER_NOT_ASKED_NOTE,
     ].join('\n'),
-    { label: 'plan-doc', phase: 'Plan', model: DOC_WRITER, effort: EFFORT, schema: PLANDOC_SCHEMA }
+    { label: 'plan-doc', phase: 'Plan', ...settingFor('doc_write'), row: 'plan_doc', schema: PLANDOC_SCHEMA }
   )
   if (!planDoc) return { ok: false, stage: 'plan', error: 'the plan writer returned nothing', recon, documents }
+  rateStakes(planDoc.stakes, planDoc.stakes_why, 'the plan writer')
+  writerTasks = planDoc.tasks
   PLAN_PATH = planDoc.path
   documents.plan = planDoc
   documents.decisions.push(...(planDoc.decisions || []).map((d) => ({ stage: 'plan', ...d })))
@@ -2089,7 +2510,8 @@ if (FROM === 'idea' || FROM === 'spec') {
   const appliedPlan = await applyAnswers('plan', PLAN_PATH, planQuestions)
   if (appliedPlan === false) return answersLost('plan', PLAN_PATH)
   if (appliedPlan) log('plan: owner answers recorded (' + (appliedPlan.commit_sha || 'no commit') + ')')
-  planReindexed = documents.plan_reviews.some((r) => r.fold && r.fold.commit_sha) || Boolean(appliedPlan && appliedPlan.commit_sha)
+  // A reviewer that reports a new commit changed the file, whatever else it reports.
+  planReindexed = documents.plan_reviews.some((r) => (r.fold && r.fold.commit_sha) || (r.review && changedSha(r.review.commit_sha, planDoc.commit_sha))) || Boolean(appliedPlan && appliedPlan.commit_sha)
 }
 
 // There is no consolidated decision recorder (removed 2026-09-12: a 6-minute Sonnet lane
@@ -2106,12 +2528,12 @@ if (planReindexed && planDoc) {
       'Read ' + PLAN_PATH + ' as it stands NOW and report it as an index. Copy; judge nothing and edit nothing.',
       '- `requirements`: every row of its "## Requirements" table, in order, with `not_built_because` where the row says',
       '  no task builds it.',
-      '- `tasks`: every "### Task N" section in order: its files, the requirement ids it delivers, its risk, what "done"',
+      '- `tasks`: every "### Task N" section in order: its files, the requirement ids it delivers, its risk and the reason given for it, what "done"',
       '  is, and its line range (`grep -n "^### Task"`; a section ends where the next heading of its level or higher starts).',
       '- `global_constraints_lines`: the range of "## Global Constraints".',
       '- `commit_sha`: ' + (TRACK_DOCS ? '`git rev-parse HEAD`' : 'the first field of `sha256sum ' + PLAN_PATH + '`') + '. Leave `task_summary`, `shared_context`, `open_questions` and `decisions` out.',
     ].join('\n'),
-    { label: 'plan-index', phase: 'Plan review', model: LIGHT, effort: 'low', schema: PLANDOC_SCHEMA }
+    { label: 'plan-index', phase: 'Plan review', model: LIGHT, effort: 'low', row: 'plan_index', schema: PLANDOC_SCHEMA }
   )
   if (remeasured) {
     planDoc = { ...remeasured, path: PLAN_PATH, decisions: planDoc.decisions || [], open_questions: planDoc.open_questions || [],
@@ -2130,16 +2552,28 @@ if (planReindexed && planDoc) {
 // ---------------------------------------------------------------------------
 phase('Slice')
 
+// The level a task is built at: what its writer said, raised by what the review said and
+// found (taskLevel).
+const taskLevels = {}
+if (AUTO && planDoc) {
+  const hits = findingsPerTask(documents.plan_reviews)
+  for (const t of planDoc.tasks) {
+    const writer = writerTaskOf(t, writerTasks, planDoc.tasks)
+    taskLevels[t.n] = taskLevel((writer || t).risk, t.risk, hits[t.n] || 0)
+  }
+}
+
 const PLAN_INDEX = planDoc
   ? 'THE PLAN DOCUMENT: ' + PLAN_PATH + '\nGlobal Constraints at lines ' + (planDoc.global_constraints_lines || '?') +
     '\nTASKS (one slice each unless a chain must be merged):\n' +
-    planDoc.tasks.map((t) => '  Task ' + t.n + ' — ' + t.title + ' — files: ' + (t.files || []).join(', ') + ' — lines ' + t.lines).join('\n')
+    planDoc.tasks.map((t) => '  Task ' + t.n + ' — ' + t.title + ' — files: ' + (t.files || []).join(', ') + ' — lines ' + t.lines +
+      (taskLevels[t.n] ? ' — level ' + taskLevels[t.n].level + (t.risk_why ? ': ' + t.risk_why : '') : '')).join('\n')
   : (PLAN_PATH ? 'THE PLAN DOCUMENT: ' + PLAN_PATH + ' — read it and index its tasks yourself.' : '')
 
 // A plan the engine wrote is converted when its tasks pass the same check the
 // orchestrator's slices do; one that fails it (more tasks than maxSlices, a task with no
 // title) goes to the slicer, which can merge and repair.
-const planSlices = planDoc ? slicesFromPlan(planDoc, PLAN_PATH, SPEC_PATH) : []
+const planSlices = planDoc ? slicesFromPlan(planDoc, PLAN_PATH, SPEC_PATH, taskLevels) : []
 const planSliceErrors = planDoc ? sliceArgErrors(planSlices, MAX_SLICES) : []
 if (planSliceErrors.length) log('the plan\'s tasks cannot be used as slices as they are, so the slicer runs: ' + planSliceErrors.join('; '))
 const PLAN_SLICES = planDoc && !planSliceErrors.length ? planSlices : null
@@ -2156,6 +2590,7 @@ if (SLICES_IN) {
       id: String(s.id).trim(), title: String(s.title).trim(), prompt: String(s.prompt).trim(),
       files: (s.files || []).map((f) => String(f).trim()), done_when: String(s.done_when).trim(),
       ...(s.risk ? { risk: s.risk } : {}),
+      ...(s.risk_why ? { risk_why: String(s.risk_why).trim() } : {}),
     })),
     uncovered: [],
     notes: [],
@@ -2237,18 +2672,29 @@ if (SLICES_IN) {
     'entry there makes the run not ok, so it holds ONLY dropped scope — never a caveat, a dependency note or a',
     'sentence saying nothing was dropped. Everything of that kind goes in `notes`.',
     '',
-    'Give every slice a `risk`: "routine" goes to a smaller model, "hard" to a stronger one. Routine is for work a',
-    'competent engineer would get right from the text alone (mechanical edits, configuration, copy, one more case of an',
-    'existing pattern). In doubt, hard.',
+    'Give every slice a `risk`: how likely a capable engineer is to get it wrong at the first try, even with care. It',
+    'decides which model writes the slice and how hard it thinks:',
+    ...LEVEL_RULE.map((l) => '  - ' + l),
+    'Judge the work, not its size or importance; in doubt between two, the higher. Say what makes it so in `risk_why`.',
+    (planDoc ? 'The plan\'s tasks are rated already, their review included: a slice has at least the highest level of its tasks. Name\nthose tasks in `tasks`.' : ''),
     '',
     'Write no code. Make no commits.',
   ].join('\n'),
-    { label: 'slice', phase: 'Slice', model: JUDGE, effort: EFFORT, schema: PLAN_SCHEMA }
+    { label: 'slice', phase: 'Slice', ...settingFor('slice'), row: 'slice', schema: PLAN_SCHEMA }
   )
 }
 
 if (!plan || !plan.slices || !plan.slices.length) {
   return { ok: false, stage: 'plan', error: 'planner returned no slices', plan, recon: recon }
+}
+
+// The slicer was told the levels; what it was told, the engine checks.
+if (planDoc && !PLAN_SLICES) {
+  plan.slices = plan.slices.map((s) => {
+    const top = (Array.isArray(s.tasks) ? s.tasks : []).filter((n) => taskLevels[n]).sort((a, b) => LEVELS.indexOf(taskLevels[b].level) - LEVELS.indexOf(taskLevels[a].level))[0]
+    if (top === undefined || higher(LEVELS, levelOf(s.risk), taskLevels[top].level) === levelOf(s.risk)) return s
+    return { ...s, risk: taskLevels[top].level, rated: levelOf(s.risk), raised_because: 'it builds task ' + top + ', which the plan and its review put at that level' }
+  })
 }
 
 // Without a slicer nobody carried Recon's notes into the shared context, so the engine
@@ -2291,9 +2737,14 @@ function planReport() {
   return { slices: plan.slices, groups: groups.length, largest_group: biggestGroup, uncovered: plan.uncovered || [], notes: plan.notes || [],
     source: SLICES_IN ? 'orchestrator' : PLAN_SLICES ? 'plan' : 'slicer' }
 }
+const builtAt = plan.slices.map((x) => levelOf(x.risk))
 log(plan.slices.length + ' slice(s) -> ' + groups.length + ' conflict-free group(s) (largest holds ' +
-  biggestGroup + '), up to ' + WAVE + ' group(s) at a time; written by ' +
-  [...new Set(plan.slices.map(coderFor))].map((m) => m + ' x' + plan.slices.filter((x) => coderFor(x) === m).length).join(', '))
+  biggestGroup + '), up to ' + WAVE + ' group(s) at a time; levels: ' +
+  LEVELS.filter((l) => builtAt.includes(l)).map((l) => {
+    const set = settingFor('implement', l)
+    return l + ' x' + builtAt.filter((x) => x === l).length + ' (' + set.model + '/' + set.effort + ')'
+  }).join(', '))
+for (const x of plan.slices.filter((y) => y.raised_because)) log(x.id + ': raised from ' + x.rated + ' to ' + x.risk + ' — ' + x.raised_because)
 if (groups.length === 1 && plan.slices.length > 2) {
   log('WARNING: all ' + plan.slices.length + ' slices merged into ONE group — their declared files overlap ' +
     'transitively, so nothing can run concurrently. Each slice still gets its own agent; this run ' +
@@ -2303,38 +2754,32 @@ if (groups.length === 1 && plan.slices.length > 2) {
 // ---------------------------------------------------------------------------
 // The cost gate — what the rest of the run would cost at API list prices.
 // ---------------------------------------------------------------------------
-const spentCounts = {
-  probe: PROBE_MODELS ? PRIMARY_MODELS.length : 0,
-  recon: 1,
-  spec: documents.spec ? 1 : 0,
-  doc_review: documents.spec_reviews.filter((r) => r.review).length +
-    [...documents.spec_reviews, ...documents.plan_reviews].filter((r) => r.edit).length,   // an editor lane is priced like a review
-  plan_doc: documents.plan && FROM !== 'plan' ? 1 : 0,
-  plan_review: documents.plan_reviews.filter((r) => r.review).length,
-  answers: (answersFor('spec').length ? 1 : 0) + (answersFor('plan').length ? 1 : 0),
-  plan_index: planReindexed ? 1 : 0,
-  slice: SLICES_IN || PLAN_SLICES ? 0 : 1,
-}
 const nSlices = plan.slices.length
+// Who reviews the diff: decided here, before the gate, so the estimate prices it.
+const REVIEW_LENSES = LENSES_PIN || (AUTO ? lensesFor(FROM, stakes.level, builtAt) : FROM === 'slices' ? 1 : 2)
+const HUNT_KEY = huntKey(builtAt)
+for (const [job, key] of [...LEVELS.filter((l) => builtAt.includes(l)).map((l) => ['implement', l]), ['patch', 'normal'], ['trace'], ['hunt', HUNT_KEY]]) {
+  const noFable = await fableLost(job, key)
+  if (noFable) return noFable
+}
 // Measured over 107 reviewed runs: 0.66 blocking findings per slice where nobody had
 // written a design, 0.10 to 0.30 where somebody had. Two at least, because the second
 // first-review lens is new and exists to find more.
 const perSlice = PATCH_SEVERITY === 'critical' ? 0.1 : (FROM === 'slices' ? 0.66 : 0.3) * (PATCH_SEVERITY === 'minor' ? 2 : 1)
 const patchedPerRound = Math.min(MAX_PATCH_PER_ROUND, Math.max(2, Math.round(nSlices * perSlice)))
-const nRoutine = plan.slices.filter((x) => x.risk === 'routine').length
-const aheadCounts = {
-  implement_hard: nSlices - nRoutine,
-  implement_routine: nRoutine,
-  review: REVIEW_LENSES + MAX_ROUNDS,
-  patch: MAX_ROUNDS * patchedPerRound,
-}
-const est = estimateRun(PROFILE, PRICES, spentCounts, aheadCounts)
+const aheadLanes = [
+  ...builtAt.map((l) => ({ row: 'implement', name: 'implement_' + l, ...settingFor('implement', l), size: LEVEL_SIZE[l] })),
+  ...(REVIEW_LENSES === 2 ? [{ row: 'review', ...settingFor('trace') }] : []),
+  { row: 'review', ...settingFor('hunt', HUNT_KEY), n: 1 + MAX_ROUNDS },
+  { row: 'patch', ...settingFor('patch', builtAt.includes('critical') ? 'critical' : 'normal'), n: MAX_ROUNDS * patchedPerRound },
+]
+const est = estimateRun(PROFILE, PRICES, spentLanes, aheadLanes)
 const estimate = {
   currency: 'USD',
   basis: 'Anthropic first-party API list prices (a non-subscription licence), read 2026-12-22; per-agent token profile measured over 117 runs, 2026-11-20..12-22. Subscription users are not billed per token: this is the size of the run at list prices.',
   prices_per_mtok: PRICES,
   slices: nSlices,
-  hard_slices: nSlices - nRoutine,
+  slices_by_level: Object.fromEntries(LEVELS.filter((l) => builtAt.includes(l)).map((l) => [l, builtAt.filter((x) => x === l).length])),
   patch_rounds: MAX_ROUNDS,
   expected_patched_findings_per_round: patchedPerRound,
   spent_so_far_usd: est.spent_usd,
@@ -2345,7 +2790,7 @@ const estimate = {
   of_which_from_unmeasured_assumptions_usd: est.assumed_usd,
   output_tokens_actually_spent_this_turn: budget.spent(),
   breakdown: est.lines,
-  note: 'The low/high band is a fixed 0.6x-1.6x of the expected figure: over 79 planned runs the middle 80% of actual costs lay between 0.63x and 1.45x of what per-lane averages predict. Rows marked measured:false are lanes whose job changed in v2.0.0. A fallback lane is not in the figure; models.fallbacks.used in the final result says if one ran.',
+  note: 'The low/high band is a fixed 0.6x-1.6x of the expected figure: over 79 planned runs the middle 80% of actual costs lay between 0.63x and 1.45x of what per-lane averages predict. Rows marked measured:false run on a model or at an effort no past run used, or do a job that changed in v2.0.0. A fallback lane and a slice handed back to a stronger agent (2% of past slices ended unfinished) are not in the figure; the final result names both.',
 }
 log('COST ESTIMATE at API list prices: ~$' + est.spent_usd + ' spent so far, ~$' + est.ahead_usd +
   ' ahead ($' + estimate.ahead_low_usd + '–$' + estimate.ahead_high_usd + ') for ' + nSlices + ' slice(s), ' +
@@ -2363,6 +2808,9 @@ if (!APPROVE_ESTIMATE && !withinCeiling) {
       'proceed. On yes, relaunch this workflow with the SAME script and resumeFromRunId, and args identical plus ' +
       'approveEstimate:true (or maxUsd:<their ceiling>). Every agent before this gate replays from cache. On no, stop: the ' +
       'documents are ' + (TRACK_DOCS ? 'committed on the branch' : 'in .verified-build/, outside git (copy them before the checkout goes)') + ' and nothing has been implemented.',
+    // What was decided and why, for the user to see before the build: any of it can be pinned
+    // on the relaunch. coder, codeJudge and reviewLenses replay everything up to here.
+    auto: autoReport(plan.slices),
     plan: planReport(),
     documents: documentsReport(),
     recon: recon,
@@ -2397,7 +2845,9 @@ const HYGIENE_RULE = 'Commit messages, code comments, changelogs and docs are re
   '  slice or task numbers, "review round" or names of these agents in them' +
   (TRACK_DOCS ? ', and no plan section numbers unless this repo already cites its documents that way.' : ', and never the plan, the spec or their paths: they are not in this repo.')
 
-function implPrompt(s, landedSiblings) {
+// `earlier`: the report of an agent that handed this slice back. `canHandBack`: a stronger
+// setting exists to hand it to, and it has not been used yet.
+function implPrompt(s, landedSiblings, earlier, canHandBack) {
   return [
     'You are the IMPLEMENTER. Write the code for the ONE slice below, prove it, and commit it.',
     '',
@@ -2415,6 +2865,13 @@ function implPrompt(s, landedSiblings) {
       landedSiblings.map((d) => d.slice.id + ' (' + d.slice.title + ')').join(', ') +
       '.\nTheir work is in the tree. Build on it; do not revisit, revert or re-do it.\n'
       : ''),
+    (earlier
+      ? 'ANOTHER AGENT HAS ALREADY TRIED THIS SLICE AND HANDED IT BACK as harder than it was rated. Its report:\n' +
+        JSON.stringify(earlier, null, 2) + '\n' +
+        'Start from what it learned, but check its conclusions: it was stuck, and may be wrong about why. Look at what it left\n' +
+        'in the tree (its commit, if it names one, and `git status` on the slice\'s files). Keep what is right, change what is\n' +
+        'not. You finish the slice.\n'
+      : ''),
     (PLAN_SLICES && PLAN_STYLE === 'contract'
       ? 'THE PLAN SECTION IS A CONTRACT: it fixes what must be true, the names, the wiring and the tests, and leaves the\n' +
         'code to you. Every numbered Behaviour line is a test you write and watch fail first. Read the code around your\n' +
@@ -2428,6 +2885,14 @@ function implPrompt(s, landedSiblings) {
     '  do not improvise. Build what stands without it, and report the rest in `not_done` with what you found.',
     '- Something wrong that this slice did not cause and does not need: leave it, and say so in notes.',
     '',
+    (canHandBack
+      ? 'IF THE SLICE IS HARDER THAN ITS LEVEL. It is rated `' + levelOf(s.risk) + '`' + (s.risk_why ? ' (' + s.risk_why + ')' : '') + ', and you were chosen for that level. When you\n' +
+        'find that it is really more than that, and you have tried and still do not have a solution you would defend, hand it\n' +
+        'back: a stronger agent takes it from where you are, and that costs less than a wrong solution that looks finished.\n' +
+        'Commit only what is right and complete, put your other edits in the slice\'s files back by hand, and report partial or\n' +
+        'failed with blocked_by "too_hard" and what you learned in `handover`. Work that is only long, or a test that needs one\n' +
+        'more try, is yours to finish.\n'
+      : ''),
     'RULES:',
     '- Implement this slice and nothing else. Return exactly one entry in slice_results.',
     '- Touch only the files your slice declares. If you genuinely must touch another, do it and SAY SO in notes.',
@@ -2458,7 +2923,8 @@ function implPrompt(s, landedSiblings) {
     '  check out anything: the tree is shared.',
     '- If the check fails on a file outside your slice that you did not touch, another implementer may be mid-edit:',
     '  re-run once after a short wait, and if it still fails say exactly that in notes rather than "fixing" their file.',
-    '- If the slice defeats you, commit what is genuinely correct and report it as partial or failed.',
+    '- If the slice defeats you, commit what is genuinely correct and report it as partial or failed, with `blocked_by`.',
+    '- In `least_sure`, name the place in your change you would check first if someone else had written it.',
     '',
     'Another model that did not write this code will review the real diff and re-run whatever this repo can',
     'run. Claiming a check passed when you did not run it will be caught, so report exactly what you ran and',
@@ -2470,17 +2936,36 @@ function implPrompt(s, landedSiblings) {
 // fresh agent, so context stays bounded by the slice, not by the group.
 async function implementGroup(group) {
   const landed = []
-  for (const s of group.slices) {
-    const impl = await callAgent(implPrompt(s, landed), {
-      label: 'impl:' + s.id,
-      phase: 'Implement',
-      model: coderFor(s),
-      effort: EFFORT,
-      schema: IMPL_SCHEMA,
-    })
-    landed.push({ slice: s, impl: impl })
-  }
+  for (const s of group.slices) landed.push(await implementSlice(s, landed))
   return landed
+}
+
+// One agent at the slice's level. If it hands the slice back as too hard, one more, a
+// stronger one, with its report; never a third. Nothing is sent up when the pins leave
+// nothing stronger to send. The second report stands for the slice and the first is kept
+// beside it. Fable is not probed for this: one critical slice in fifty comes here, a lost
+// lane falls back to Opus, and a probe that fails would cost every later resume its replay.
+async function implementSlice(s, landed) {
+  const level = levelOf(s.risk)
+  const set = settingFor('implement', level)
+  const stronger = AUTO ? strongerThan(level) : null
+  const canHandBack = Boolean(stronger)
+  const opts = { label: 'impl:' + s.id, phase: 'Implement', row: 'implement', schema: IMPL_SCHEMA }
+  const impl = await callAgent(implPrompt(s, landed, null, canHandBack), { ...opts, ...set })
+  const back = canHandBack ? handedBack(impl) : null
+  if (!back) return { slice: s, impl: impl }
+  if (!budgetLeft(60000)) {
+    log(s.id + ': handed back as too hard, but the token budget is nearly gone — left as it is')
+    return { slice: s, impl: impl }
+  }
+  const why = String(back.handover || back.notes || '').trim()
+  log(s.id + ': handed back by ' + set.model + '/' + set.effort + ' (rated ' + level + ') — a fresh agent takes it on ' + stronger.model + '/' + stronger.effort + ': ' + why.slice(0, 200))
+  const up = { slice: s.id, from: level, to: stronger.level, model: stronger.model, effort: stronger.effort, why: why }
+  escalations.push(up)
+  const second = await callAgent(implPrompt(s, landed, back, false), { ...opts, label: opts.label + ':up', model: stronger.model, effort: stronger.effort })
+  const ran = laneTimings.find((t) => t.label === opts.label + ':up')
+  if (second && ran) Object.assign(up, { model: ran.model, effort: ran.effort })
+  return second ? { slice: s, impl: second, earlier: impl } : { slice: s, impl: impl }
 }
 
 const built = (await runGroups(groups, WAVE, implementGroup, 'implement wave')).filter(Boolean).flat()
@@ -2490,13 +2975,29 @@ const neverRan = plan.slices.filter((s) => !built.some((b) => b.slice.id === s.i
 const notImplemented = built.filter((b) => !b.impl).map((b) => b.slice.id)
 if (neverRan.length) log('WARNING: ' + neverRan.length + ' slice(s) never ran (the runtime dropped their group): ' + neverRan.join(', '))
 if (notImplemented.length) log('WARNING: ' + notImplemented.length + ' slice(s) had no implementer result after the fallback: ' + notImplemented.join(', '))
-const violations = footprintViolations(built, groups)
+// Both agents of a handed-back slice count: either may have edited another slice's file.
+const violations = footprintViolations(built.flatMap((b) => (b.earlier ? [{ slice: b.slice, impl: b.earlier }, b] : [b])), groups)
 if (violations.length) log('WARNING: ' + violations.length + ' undeclared file(s) touched inside another group\'s footprint: ' +
   violations.map((v) => v.slice + ' -> ' + v.file + ' (declared by ' + v.collides_with.join(', ') + ')').join('; '))
 
 log('implemented ' + built.length + '/' + plan.slices.length + ' slice(s)')
 // The implementers' own reports, as the adversary sees them: claims, not evidence.
-const implReports = built.map((b) => ({ slice: b.slice.id, impl: b.impl }))
+const implReports = built.map((b) => ({ slice: b.slice.id, impl: b.impl, ...(b.earlier ? { handed_back_by_first_agent: b.earlier } : {}) }))
+
+// Where the reviewers look first. Over 539 past slices built from a plan, the critical ones
+// (3 in 10) held 6 of every 10 blocking findings; a slice its author did not finish held
+// four times as many as one reported done.
+const startHere = built.map((b) => {
+  const r = ((b.impl && b.impl.slice_results) || [])[0] || {}
+  const why = []
+  if (levelOf(b.slice.risk) === 'critical') why.push('critical' + (b.slice.risk_why ? ': ' + b.slice.risk_why : ''))
+  if (b.slice.raised_because) why.push(b.slice.raised_because)
+  if (b.earlier) why.push('its first agent handed it back as too hard')
+  if (!b.impl) why.push('its implementer returned nothing')
+  else if (r.status !== 'done') why.push('reported ' + (r.status || 'without a status') + (r.blocked_by ? ' (' + r.blocked_by + ')' : ''))
+  if (String(r.least_sure || '').trim()) why.push('its author is least sure of: ' + String(r.least_sure).trim())
+  return why.length ? '- ' + b.slice.id + ' (' + ((b.slice.files || []).join(', ') || 'files unknown') + ') — ' + why.join('; ') : ''
+}).filter(Boolean)
 
 function sliceBlock(s) {
   return [
@@ -2555,6 +3056,8 @@ function reviewPrompt(lens, roundLabel, extra) {
     JSON.stringify(implReports, null, 2),
     '',
     (extra || ''),
+    (startHere.length ? 'START HERE, where past builds and the authors themselves say the trouble is likeliest:\n' + startHere.join('\n') +
+      '\nThen read the rest with the same care: 4 in 10 of the blocking defects in past builds were in slices nobody had marked.\n' : ''),
     'READ THE ACTUAL DIFF YOURSELF — do not review the reports:',
     '  ' + DIFF_CMD,
     'Set diff_reviewed:true only if you ran that and read the output.',
@@ -2639,7 +3142,7 @@ function stampReview(rev, n) {
 phase('Review')
 if (!budgetLeft(40000)) return outOfBudget('review', { never_ran: neverRan, not_implemented: notImplemented, implementation: implReports })
 function reviewLane(lens, label, roundLabel, extra) {
-  return callAgent(reviewPrompt(lens, roundLabel, extra), { label: label, phase: 'Review', model: CODE_JUDGE, effort: EFFORT, schema: REVIEW_SCHEMA })
+  return callAgent(reviewPrompt(lens, roundLabel, extra), { label: label, phase: 'Review', row: 'review', ...(lens === 'trace' ? settingFor('trace') : settingFor('hunt', HUNT_KEY)), schema: REVIEW_SCHEMA })
 }
 // A half that returned nothing after its fallback is not the end of the review, but the
 // run cannot be clean on the other half alone unless a later full re-review covers it.
@@ -2711,6 +3214,12 @@ while (
   const patchGroups = groupByFileConflict(take.map((f) => ({ id: f.id, files: patchFootprint(f), finding: f })))
   log('round ' + round + ': ' + take.length + ' finding(s) in ' + patchGroups.length + ' file-disjoint group(s), one patcher each')
 
+  // A critical finding, or one in a critical slice, gets the patcher more thinking.
+  function patchSetting(findings) {
+    const critical = findings.some((f) => f.severity === 'critical' || touchesCritical(f, plan.slices))
+    return settingFor('patch', critical ? 'critical' : 'normal')
+  }
+
   function patchSome(findings) {
     return callAgent(
         [
@@ -2754,7 +3263,7 @@ while (
           '- `results` has exactly one entry per finding, under the id you were given. Two findings with one cause get one fix',
           '  and two entries.',
         ].join('\n'),
-      { label: 'patch:' + findings.map((f) => f.id).join('+'), phase: 'Patch', model: PATCHER, effort: EFFORT, schema: PATCH_SCHEMA }
+      { label: 'patch:' + findings.map((f) => f.id).join('+'), phase: 'Patch', row: 'patch', ...patchSetting(findings), schema: PATCH_SCHEMA }
     ).then((p) => {
       const ids = findings.map((f) => f.id)
       return findings.map((f) => ({ finding: f, patch: patchResultFor(p && p.results, f.id, ids) }))
@@ -2867,6 +3376,11 @@ if (reviewMissing) notOk.push('the adversarial review returned nothing after its
 if (halfReviewed) notOk.push('half of the first review is missing (' + halfReviewed + ') and no full re-review followed it')
 if (neverRan.length) notOk.push(neverRan.length + ' slice(s) never ran: ' + neverRan.join(', '))
 if (notImplemented.length) notOk.push(notImplemented.length + ' slice(s) not implemented (no implementer result): ' + notImplemented.join(', '))
+// The author says a slice is not finished and the review found nothing about it: one of the
+// two is wrong, and no patch round has looked. With a finding on it, the round did.
+const unfinished = built.filter((b) => b.impl && (((b.impl.slice_results || [])[0]) || {}).status !== 'done' &&
+  !((firstReview && firstReview.findings) || []).some((f) => slicesOfFinding(f, plan.slices).some((s) => s.id === b.slice.id))).map((b) => b.slice.id)
+if (unfinished.length) notOk.push(unfinished.length + ' slice(s) not finished by their own report, and no review finding says what is missing: ' + unfinished.join(', '))
 if (plan.uncovered && plan.uncovered.length) notOk.push('scope left uncovered: ' + plan.uncovered.join(' | '))
 if (violations.length) notOk.push(violations.length + ' undeclared file(s) touched inside another group\'s footprint: ' + violations.map((v) => v.slice + ' -> ' + v.file).join(', '))
 if (uncommittedAtReview) notOk.push('uncommitted changes in the tree at review time (not in the reviewed diff): ' + uncommittedAtReview.slice(0, 300))
@@ -2874,9 +3388,14 @@ if (review && review.diff_reviewed !== true) notOk.push('the final review did no
 if (review && HAS_CHECKS && review.executed !== true) notOk.push('the final review did not run the check command (executed:false): nothing independent executed the suite')
 if (review && openFindings.length) notOk.push('the final review is not clean: ' + openFindings.length + ' finding(s) open')
 if (notOk.length) log('NOT OK — ' + notOk.join('; '))
-const metrics = runMetrics(plan.slices, firstReview, review, rounds)
+const metrics = runMetrics(plan.slices, firstReview, review, rounds, escalations)
 log('metrics: ' + metrics.first_review_blocking + ' blocking finding(s) at the first review over ' + metrics.slices + ' slice(s) (' + metrics.first_review_blocking_per_slice +
   ' each)' + (metrics.after_patch_blocking === null ? '' : '; after patching ' + metrics.after_patch_blocking + ', of which ' + metrics.after_patch_new + ' new'))
+
+function ranOn(label) {
+  const t = laneTimings.find((x) => (label instanceof RegExp ? label.test(x.label) : x.label === label))
+  return t ? t.model : null
+}
 
 return {
   ok: notOk.length === 0,
@@ -2905,14 +3424,15 @@ return {
   // adversarial review and fold-in of them, and — first thing to report — every decision a
   // writer took because there was no owner to ask.
   documents: { ...documentsReport(), doc_rounds: DOC_ROUNDS, pause_for_owner: PAUSE_FOR_OWNER },
+  // Every choice auto made, with who rated what and why, and every lane's model and effort.
+  auto: autoReport(plan.slices),
   models: {
-    // What actually ran, not what the engine pins by default: docWriter / docJudge move
-    // the first four of these, and a result that named the default would misreport which
-    // model reviewed the spec.
-    spec: DOC_WRITER, plan: DOC_WRITER, doc_review: DOC_JUDGE, owner_answers: DOC_JUDGE,
-    implement: CODER, implement_by_slice: Object.fromEntries(plan.slices.map((x) => [x.id, coderFor(x)])), patch: PATCHER,
-    review: CODE_JUDGE, review_lenses: REVIEW_LENSES, slice: SLICES_IN ? 'orchestrator' : PLAN_SLICES ? 'plan' : JUDGE, recon: LIGHT, probed: PRIMARY_MODELS,
-    plan_style: PLAN_STYLE, agent_type: AGENT_TYPE || null, effort: EFFORT, max_concurrent: WAVE,
+    // The model each lane's answer came from, or null when it did not run in this start mode.
+    spec: ranOn('spec'), plan: ranOn('plan-doc'), doc_review: ranOn(/^(spec|plan)-review:/), owner_answers: ranOn(/-answers$/),
+    implement: CODER, implement_by_slice: Object.fromEntries(built.map((b) => [b.slice.id, ranOn('impl:' + b.slice.id + (b.earlier ? ':up' : ''))])), patch: ranOn(/^patch:/),
+    review: ranOn('adversary:r0'), review_lenses: REVIEW_LENSES, slice: SLICES_IN ? 'orchestrator' : PLAN_SLICES ? 'plan' : ranOn('slice'), recon: LIGHT,
+    probed: PROBE_MODELS ? [...new Set(spentLanes.filter((l) => l.row === 'probe').map((l) => l.model))] : [],
+    plan_style: PLAN_STYLE, agent_type: AGENT_TYPE || null, effort: EFFORT_PIN || (AUTO ? 'auto' : 'high'), max_concurrent: WAVE,
     // Lanes whose primary model returned nothing and were re-run once on the other
     // tier. A verdict from a fallback lane is still a verdict, but say which model gave it.
     fallbacks: { enabled: FALLBACK, coder: CODER_FALLBACK, judge: JUDGE_FALLBACK, used: fallbacksUsed },

@@ -28,12 +28,29 @@ const QUESTION_ITEMS = {
   },
 }
 
-const RISK_ITEM = { type: 'string', enum: ['hard', 'routine'], description: 'Which model writes it. "routine" only when a competent engineer would get it right from the text alone: mechanical edits, configuration, copy, documentation, a new case of a pattern already in this repo. "hard" for everything else, and always for parsing or matching rules, concurrency, security or permissions, money, stored data and migrations, a public interface, code that must stay fast on large or hostile input, or a seam between components. In doubt, hard.' }
+// The words the ratings were measured with (src/05-auto.js). Changing them changes what a
+// level means, so the figures there stop holding.
+const LEVEL_RULE = [
+  'routine: mechanical, the text says exactly what to type: copy, configuration, a rename, one more case of a pattern already here.',
+  'standard: ordinary feature work with a clear description.',
+  'hard: interacting rules, states or orderings, hidden edge cases, existing behaviour that must not change.',
+  'critical: adversarial or unbounded input, concurrency, a security boundary, stored data that cannot be repaired.',
+]
+
+const RISK_ITEM = { type: 'string', enum: LEVELS, description: 'How likely a capable engineer is to get it wrong at the first try even with care; it decides which model writes it and how hard that model thinks. ' +
+  LEVEL_RULE.join(' ') + ' Judge the work, not its size or its importance. In doubt between two, the higher.' }
+
+const RISK_WHY_ITEM = { type: 'string', description: 'What makes it that level, in a few words: the thing that is easy to get wrong.' }
+
+const STAKES_ITEM = { type: 'string', enum: STAKES, description: 'What a mistake that ships would cost. high: it could lose or leak data, money or access, break an interface that people outside this repo already use, or do something a follow-up commit cannot undo; you must be able to NAME what would be lost. ' +
+  'low: nobody outside the team would notice, or it is put right in minutes. normal: everything else. A large, difficult or important task is not high for that reason alone.' }
+
+const STAKES_WHY_ITEM = { type: 'string', description: 'What exactly would be lost, broken or leaked, and how; for low, why nobody would notice.' }
 
 const RECON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['is_git_repo', 'head_sha', 'branch', 'is_trunk', 'dirty', 'ecosystem', 'verify_commands', 'has_executable_checks', 'today'],
+  required: ['is_git_repo', 'head_sha', 'branch', 'is_trunk', 'dirty', 'ecosystem', 'verify_commands', 'has_executable_checks', 'today', 'stakes', 'stakes_why'],
   properties: {
     is_git_repo: { type: 'boolean', description: 'True only if `git rev-parse --is-inside-work-tree` succeeded.' },
     head_sha: { type: 'string', description: 'Full sha from `git rev-parse HEAD`, or empty if there are no commits yet.' },
@@ -87,6 +104,8 @@ const RECON_SCHEMA = {
       },
     },
     owner_questions: QUESTION_ITEMS,
+    stakes: STAKES_ITEM,
+    stakes_why: STAKES_WHY_ITEM,
   },
 }
 
@@ -104,7 +123,7 @@ const PLAN_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['id', 'title', 'prompt', 'files', 'done_when', 'risk'],
+        required: ['id', 'title', 'prompt', 'files', 'done_when', 'risk', 'risk_why'],
         properties: {
           id: { type: 'string', description: 'Short stable id, e.g. s1' },
           title: { type: 'string' },
@@ -112,6 +131,8 @@ const PLAN_SCHEMA = {
           files: { type: 'array', items: { type: 'string' }, description: 'Every file this slice will create or modify. Repo-relative. Be complete: overlap here is what serialises slices.' },
           done_when: { type: 'string', description: 'The observable condition that means this slice is done.' },
           risk: RISK_ITEM,
+          risk_why: RISK_WHY_ITEM,
+          tasks: { type: 'array', items: { type: 'integer' }, description: 'The numbers of the plan\'s tasks this slice builds. Leave it out when no list of numbered tasks was given.' },
         },
       },
     },
@@ -140,6 +161,9 @@ const IMPL_SCHEMA = {
           checks_passed: { type: 'boolean' },
           deviations: { type: 'array', items: { type: 'string' }, description: 'Every place you built something other than what the slice or its plan section says, with the reason and the evidence. Empty when there is none.' },
           not_done: { type: 'array', items: { type: 'string' }, description: 'Every behaviour, test or file the slice asks for that is NOT in your commit, with why. Empty only after you checked each one against the diff.' },
+          blocked_by: { type: 'string', enum: ['too_hard', 'needs_decision', 'outside'], description: 'Only when status is partial or failed. too_hard: the slice is harder than its level and a stronger agent should take it. needs_decision: someone has to choose, or a contract between slices has to change. outside: a dependency, a service, a credential or a broken tree that no agent on this slice can put right.' },
+          handover: { type: 'string', description: 'With blocked_by too_hard: what you tried, what you ruled out and how you know, and where the difficulty is. The next agent starts from this.' },
+          least_sure: { type: 'string', description: 'The place in your change you are least sure of and what could be wrong there, as file:line and one or two sentences. The reviewers start there. Empty only if there is honestly none.' },
           notes: { type: 'string', description: 'Anything the reviewer must know, including files you touched outside your declared set and why.' },
         },
       },
@@ -233,7 +257,7 @@ const PATCH_SCHEMA = {
 const SPEC_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['path', 'slug', 'classification', 'title', 'summary', 'decisions', 'commit_sha'],
+  required: ['path', 'slug', 'classification', 'title', 'summary', 'decisions', 'stakes', 'stakes_why', 'commit_sha'],
   properties: {
     path: { type: 'string', description: 'Repo-relative path of the spec file you wrote and committed.' },
     slug: { type: 'string', description: 'The kebab-case slug used in the file name, e.g. armable-plans-one-predicate.' },
@@ -248,6 +272,8 @@ const SPEC_SCHEMA = {
         properties: { question: { type: 'string' }, decision: { type: 'string' }, why: { type: 'string' } },
       },
     },
+    stakes: STAKES_ITEM,
+    stakes_why: STAKES_WHY_ITEM,
     out_of_scope: { type: 'array', items: { type: 'string' }, description: 'Sub-projects or requirements deliberately left for a later spec.' },
     open_questions: QUESTION_ITEMS,
     commit_sha: { type: 'string' },
@@ -274,6 +300,7 @@ const DOC_REVIEW_SCHEMA = {
           id: { type: 'string', description: 'F1, F2, …' },
           severity: { type: 'string', enum: ['critical', 'major', 'minor'] },
           where: { type: 'string', description: 'The section, task or step the finding is about.' },
+          tasks: { type: 'array', items: { type: 'integer' }, description: 'In a plan review: the number of every task the finding is about (N of "### Task N"). It raises the level those tasks are built at. Empty for a finding about no task in particular.' },
           claim: { type: 'string', description: 'What is wrong, specifically.' },
           evidence: { type: 'string', description: 'What you ran or read that shows it: a command and its output, a file:line, a contradiction quoted from the document.' },
           fix: { type: 'string', description: 'What the document should say instead.' },
@@ -283,6 +310,8 @@ const DOC_REVIEW_SCHEMA = {
       },
     },
     recommendations: { type: 'array', items: { type: 'string' }, description: 'Advisory; never blocks.' },
+    stakes: STAKES_ITEM,
+    stakes_why: STAKES_WHY_ITEM,
     questions_for_owner: QUESTION_ITEMS,
     commit_sha: { type: 'string', description: 'The NEW commit that carries your edits to the document (fold-ins and the fold-in record), or, when your brief says the document is not committed, the file\'s sha256 after your last edit; empty only when there are no findings.' },
     document_diff_stat: { type: 'string', description: 'The output of `git show --stat <commit_sha> -- <the document>`, pasted verbatim; it must list the document. Empty only when there are no findings or the document is not committed.' },
@@ -347,7 +376,7 @@ const PLANDOC_SCHEMA = {
       type: 'array', minItems: 1,
       description: 'One entry per "### Task N" section, in order, as the file now stands.',
       items: {
-        type: 'object', additionalProperties: false, required: ['n', 'title', 'files', 'lines', 'covers', 'risk', 'done_when'],
+        type: 'object', additionalProperties: false, required: ['n', 'title', 'files', 'lines', 'covers', 'risk', 'risk_why', 'done_when'],
         properties: {
           n: { type: 'integer' },
           title: { type: 'string' },
@@ -355,10 +384,13 @@ const PLANDOC_SCHEMA = {
           lines: { type: 'string', description: 'The task section\'s line range in the plan file, e.g. "94-492", measured with grep -n after your last edit.' },
           covers: { type: 'array', items: { type: 'string' }, description: 'The ids of the requirements this task delivers.' },
           risk: RISK_ITEM,
+          risk_why: RISK_WHY_ITEM,
           done_when: { type: 'string', description: 'The observable condition that means this task is done.' },
         },
       },
     },
+    stakes: STAKES_ITEM,
+    stakes_why: STAKES_WHY_ITEM,
     global_constraints_lines: { type: 'string', description: 'Line range of the "## Global Constraints" section, e.g. "25-39".' },
     task_summary: { type: 'string', description: 'The brief every implementer and patcher gets in place of the spec: what the build is for and EVERY hard constraint, verbatim where the spec states one. A constraint left out here is one they may never see.' },
     shared_context: { type: 'string', description: 'What every implementer would otherwise rediscover: where things live, the helpers and fixtures to reuse (with paths), the repo guards that will trip, what not to touch.' },

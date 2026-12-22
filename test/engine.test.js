@@ -64,7 +64,8 @@ function table(over) {
   return Object.assign(t, over || {})
 }
 
-async function run(args, over) {
+// `opt.dead`: models this account cannot use. `opt.budget`: the turn's token budget.
+async function run(args, over, opt) {
   const calls = []
   const logs = []
   const t = table(over)
@@ -72,6 +73,7 @@ async function run(args, over) {
     const label = (opts && opts.label) || 'agent'
     const base = label.replace(/:fb-\w+$/, '')
     calls.push({ label, model: opts && opts.model, prompt, opts })
+    if (opt && opt.dead && opt.dead.includes(opts.model)) return null
     let hit = Object.prototype.hasOwnProperty.call(t, base) ? t[base] : undefined
     if (hit === undefined) {
       const star = Object.keys(t).find((k) => k.endsWith('*') && base.startsWith(k.slice(0, -1)))
@@ -84,7 +86,7 @@ async function run(args, over) {
   }
   const parallel = (thunks) => Promise.all(thunks.map((fn) => Promise.resolve().then(fn).catch(() => null)))
   const pipeline = () => { throw new Error('pipeline is not used by the engine') }
-  const budget = { total: null, spent: () => 0, remaining: () => Infinity }
+  const budget = { total: null, spent: () => 0, remaining: () => Infinity, ...((opt && opt.budget) || {}) }
   const out = await engine(args, agent, parallel, pipeline, (m) => logs.push(String(m)), () => {}, budget)
   return { out, calls, logs, labels: calls.map((c) => c.label) }
 }
@@ -293,7 +295,7 @@ test('opus writes and reviews both documents, and a lost writer falls back to fa
   assert.equal(modelOf('spec'), 'opus')
   assert.equal(modelOf('spec:fb-fable'), 'fable')
   for (const l of ['spec-review:r1', 'plan-doc', 'plan-review:r1']) assert.equal(modelOf(l), 'opus', l)
-  assert.equal(out.estimate.breakdown['done:spec'].model, 'opus')
+  assert.equal(out.estimate.breakdown['done:spec'].model, 'fable', 'what was spent is priced on the model that did the work')
   assert.equal(out.estimate.breakdown['done:plan_doc'].model, 'opus')
 })
 
@@ -342,11 +344,11 @@ test('a document lane on the top tier still falls back instead of losing the gat
 
 test('a model alias the engine does not know is refused out loud and the lane keeps its default', async () => {
   const { out, calls, labels, logs } = await run({ ...BASE_ARGS, docWriter: 'gpt-9', docJudge: '' })
-  assert.ok(logs.some((l) => /ignoring docWriter:"gpt-9"/.test(l) && /stays on opus/.test(l)), logs.join('\n'))
+  assert.ok(logs.some((l) => /ignoring docWriter:"gpt-9"/.test(l) && /stays on auto/.test(l)), logs.join('\n'))
   assert.equal(calls.find((c) => c.label === 'spec').model, 'opus')
   assert.equal(calls.find((c) => c.label === 'spec-review:r1').model, 'opus')
   assert.deepEqual(labels.filter((l) => l.startsWith('probe:')).sort(), ['probe:opus', 'probe:sonnet'])
-  assert.equal(out.estimate.breakdown['done:probe'].agents, 2)
+  assert.deepEqual([out.estimate.breakdown['done:probe'].model, out.estimate.breakdown['done:probe (opus/low)'].model], ['sonnet', 'opus'])
 })
 
 test('a fallback lane is recorded and its label carries the tier', async () => {
@@ -947,7 +949,7 @@ test('risk routes the implementers: routine to sonnet, hard and unlabelled to op
   const a = await run(APPROVED)
   assert.deepEqual(a.out.models.implement_by_slice, { t1: 'opus', t2: 'sonnet' })
   assert.deepEqual([modelIn(a.calls, 'impl:t1'), modelIn(a.calls, 'impl:t2'), modelIn(a.calls, 'patch:r0:F1')], ['opus', 'sonnet', 'opus'])
-  assert.equal(a.out.cost.estimate.hard_slices, 1)
+  assert.deepEqual(a.out.cost.estimate.slices_by_level, { routine: 1, hard: 1 })
   const b = await run({ task: 'x', from: 'slices', slices: [SLICES[0], { ...SLICES[1], risk: 'routine' }], maxUsd: 60 })
   assert.deepEqual(b.out.models.implement_by_slice, { s1: 'opus', s2: 'sonnet' })
   await assert.rejects(run({ task: 'x', from: 'slices', slices: [{ ...SLICES[0], risk: 'easy' }] }), /risk "easy"/)
@@ -1100,6 +1102,339 @@ test('nothing asks for review ids in commit messages: implementers and patchers 
 
 test('the result carries the figures to compare the next run with', async () => {
   const { out } = await run(APPROVED)
-  assert.deepEqual(out.metrics, { slices: 2, hard_slices: 1, first_review_blocking: 1, first_review_blocking_per_slice: 0.5,
+  assert.deepEqual(out.metrics, { slices: 2, by_level: { levels: { hard: { slices: 1, blocking: 1, handed_back: 0 }, routine: { slices: 1, blocking: 0, handed_back: 0 } }, blocking_without_a_slice: 0 },
+    first_review_blocking: 1, first_review_blocking_per_slice: 0.5,
     requirement_gaps: 0, after_patch_blocking: 0, after_patch_re_raised: 0, after_patch_new: 0 })
+})
+
+// ----- Auto-decide ---------------------------------------------------------
+const setIn = (calls, label) => { const c = calls.find((x) => x.label === label); return c && c.opts.model + '/' + c.opts.effort }
+const HIGH = { recon: { ...RECON, stakes: 'high', stakes_why: 'the migration rewrites stored invoices' }, 'probe:fable': { ok: true } }
+
+test('with ordinary stakes and levels the lanes run where the table puts them, and nobody probes fable', async () => {
+  const { out, calls, labels } = await run(APPROVED, { recon: { ...RECON, stakes: 'normal', stakes_why: 'a visible bug' } })
+  assert.deepEqual(['recon', 'spec', 'spec-review:r1', 'plan-doc', 'plan-review:r1', 'impl:t1', 'impl:t2', 'requirements:r0', 'adversary:r0', 'patch:r0:F1', 'adversary:r1'].map((l) => setIn(calls, l)),
+    ['sonnet/high', 'opus/high', 'opus/high', 'opus/high', 'opus/high', 'opus/high', 'sonnet/medium', 'opus/high', 'opus/high', 'opus/high', 'opus/high'])
+  assert.ok(!labels.includes('probe:fable'))
+  assert.deepEqual([out.auto.on, out.auto.stakes.level, out.auto.stakes.by, out.auto.stakes.why], [true, 'normal', 'recon', 'a visible bug'])
+  assert.deepEqual(out.auto.pinned, {})
+  assert.ok(out.auto.lanes.includes('impl:t2: sonnet/medium'))
+  assert.equal(out.ok, true, out.not_ok.join(' | '))
+})
+
+test('high stakes put fable on the document reviews and the defect hunt, after one probe, and opus writes at xhigh', async () => {
+  const { out, calls, labels } = await run(APPROVED, HIGH)
+  assert.deepEqual(['spec', 'spec-review:r1', 'plan-doc', 'plan-review:r1', 'requirements:r0', 'adversary:r0', 'adversary:r1', 'impl:t1', 'impl:t2'].map((l) => setIn(calls, l)),
+    ['opus/xhigh', 'fable/high', 'opus/xhigh', 'fable/high', 'opus/high', 'fable/high', 'fable/high', 'opus/high', 'sonnet/medium'])
+  assert.equal(labels.filter((l) => l === 'probe:fable').length, 1)
+  assert.ok(labels.indexOf('probe:fable') > labels.indexOf('spec') && labels.indexOf('probe:fable') < labels.indexOf('spec-review:r1'))
+  assert.deepEqual(out.models.probed, ['sonnet', 'opus', 'fable'])
+  assert.equal(out.cost.estimate.breakdown['done:doc_review'].model, 'fable')
+  assert.equal(out.cost.estimate.breakdown['ahead:review (fable/high)'].agents, 2)
+})
+
+test('an agent that reads more can raise the stakes for everything after it, and cannot lower them', async () => {
+  const up = { ...table().spec, stakes: 'high', stakes_why: 'deletes the old rows' }
+  const a = await run(APPROVED, { recon: { ...RECON, stakes: 'low', stakes_why: 'internal' }, spec: up, 'probe:fable': { ok: true },
+    'spec-review:r1': { ...table()['spec-review:r1'], stakes: 'low', stakes_why: 'fine' } })
+  assert.deepEqual(['spec', 'spec-review:r1', 'plan-doc', 'adversary:r0'].map((l) => setIn(a.calls, l)), ['opus/medium', 'fable/high', 'opus/xhigh', 'fable/high'])
+  assert.deepEqual(a.out.auto.stakes.raised, [{ from: 'low', to: 'high', by: 'the spec writer', why: 'deletes the old rows' }])
+  const b = await run(APPROVED, { 'plan-review:r1': { ...table()['plan-review:r1'], stakes: 'high', stakes_why: 'x' }, 'probe:fable': { ok: true } })
+  assert.deepEqual(['plan-review:r1', 'adversary:r0'].map((l) => setIn(b.calls, l)), ['opus/high', 'fable/high'])
+  assert.ok(b.labels.indexOf('probe:fable') < b.labels.findIndex((l) => l.startsWith('impl:')), 'probed before anything is built')
+  const c = await run(APPROVED, { 'plan-doc': { ...table()['plan-doc'], stakes: 'high', stakes_why: 'x' }, 'probe:fable': { ok: true } })
+  assert.deepEqual(['plan-doc', 'plan-review:r1'].map((l) => setIn(c.calls, l)), ['opus/high', 'fable/high'])
+  assert.equal(c.out.auto.stakes.by, 'the plan writer')
+})
+
+test('an account without fable is told so before the lane that wants it, and maxModel goes on from there', async () => {
+  const none = { ...HIGH, 'probe:fable': new Error('model not enabled') }
+  const { out, labels, calls } = await run(APPROVED, none)
+  assert.deepEqual([out.ok, out.stage], [false, 'probe'])
+  assert.match(out.error, /maxModel:'opus'/)
+  assert.match(out.error, /rewrites stored invoices/)
+  assert.match(out.error, /model not enabled/)
+  assert.equal(labels[labels.length - 1], 'probe:fable')
+  const again = await run({ ...APPROVED, maxModel: 'opus' }, none)
+  assert.equal(again.out.ok, true, again.out.not_ok && again.out.not_ok.join(' | '))
+  assert.deepEqual(['spec-review:r1', 'plan-review:r1', 'adversary:r0'].map((l) => setIn(again.calls, l)), ['opus/xhigh', 'opus/xhigh', 'opus/xhigh'])
+  assert.ok(!again.labels.includes('probe:fable'))
+  const before = calls.slice(0, -1)
+  assert.deepEqual(again.calls.slice(0, before.length).map((c) => [c.prompt, c.opts]), before.map((c) => [c.prompt, c.opts]), 'the relaunch replays everything up to the probe')
+  assert.deepEqual(again.out.auto.pinned, { maxModel: 'opus' })
+})
+
+test('the caller\'s stakes are final, whatever the agents say', async () => {
+  const down = await run({ ...APPROVED, stakes: 'normal' }, HIGH)
+  assert.equal(setIn(down.calls, 'spec-review:r1'), 'opus/high')
+  assert.ok(down.logs.some((l) => /stakes stay normal/.test(l)))
+  const up = await run({ ...APPROVED, stakes: 'high' }, { 'probe:fable': { ok: true } })
+  assert.equal(setIn(up.calls, 'spec-review:r1'), 'fable/high')
+  const typo = await run({ ...APPROVED, stakes: 'huge', maxModel: 'gpt', effort: 'hihg' })
+  for (const re of [/ignoring stakes:"huge"/, /ignoring maxModel:"gpt"/, /ignoring effort:"hihg"/]) assert.ok(typo.logs.some((l) => re.test(l)), String(re))
+})
+
+test('auto:false is the fixed routing: ratings change nothing and nobody hands a slice back', async () => {
+  const { out, calls, labels } = await run({ ...APPROVED, auto: false }, { ...HIGH,
+    'impl:t1': { slice_results: [{ id: 't1', status: 'partial', blocked_by: 'too_hard', files_touched: [], notes: '' }] } })
+  const lanes = calls.filter((c) => !c.label.startsWith('probe:')).map((c) => c.opts.effort)
+  assert.deepEqual([...new Set(lanes)], ['high'])
+  assert.deepEqual(['impl:t1', 'impl:t2', 'spec-review:r1', 'adversary:r0'].map((l) => setIn(calls, l)), ['opus/high', 'sonnet/high', 'opus/high', 'opus/high'])
+  assert.ok(!labels.includes('impl:t1:up') && !labels.includes('probe:fable'))
+  assert.doesNotMatch(promptIn(calls, 'impl:t1'), /HARDER THAN ITS LEVEL/)
+  assert.equal(out.auto.on, false)
+  assert.equal(out.models.effort, 'high')
+})
+
+test('an effort pin holds for every lane, and with a model pin leaves nothing to hand a slice to', async () => {
+  const { calls } = await run({ ...APPROVED, effort: 'xhigh', coder: 'opus' }, HIGH)
+  assert.deepEqual([...new Set(calls.filter((c) => !c.label.startsWith('probe:')).map((c) => c.opts.effort))], ['xhigh'])
+  assert.doesNotMatch(promptIn(calls, 'impl:t2'), /HARDER THAN ITS LEVEL/)
+})
+
+test('a serious finding in the plan review raises the tasks it names, on the plan as it reads afterwards', async () => {
+  const finding = (id, tasks) => ({ id, severity: 'major', where: 'Task 2', tasks, claim: id, evidence: 'e', fix: 'f', disposition: 'folded', changed: 'c' })
+  const { out, calls, logs } = await run(APPROVED, {
+    'plan-review:r1': { status: 'issues_found', findings: [finding('F1', [2]), finding('F2', [2]), finding('F3', [2])], commit_sha: 'p2', document_diff_stat: ' docs/plans/2026-09-11-x.md | 6 +-', summary: 's' },
+    'plan-index': { path: 'docs/plans/2026-09-11-x.md', title: 'x', commit_sha: 'p2', requirements: REQS, tasks: [{ ...TASKS[0], risk: 'critical', risk_why: 'two writers' }, TASKS[1]] },
+  })
+  assert.deepEqual(out.plan.slices.map((s) => [s.id, s.rated, s.risk]), [['t1', 'hard', 'critical'], ['t2', 'routine', 'hard']])
+  assert.deepEqual(['impl:t1', 'impl:t2', 'adversary:r0', 'patch:r0:F1'].map((l) => setIn(calls, l)), ['opus/xhigh', 'opus/high', 'opus/xhigh', 'opus/xhigh'])
+  assert.deepEqual(out.auto.slices.map((s) => [s.level, s.rated, s.raised_because]), [['critical', 'hard', 'the plan reviewer raised it'], ['hard', 'routine', 'the plan review found 3 serious problem(s) in this task']])
+  assert.ok(logs.some((l) => /t2: raised from routine to hard/.test(l)))
+  assert.match(promptIn(calls, 'adversary:r0'), /START HERE[\s\S]*- t1 \(src\/a\.js\) — critical: two writers; the plan reviewer raised it[\s\S]*4 in 10/)
+})
+
+test('a slice handed back as too hard goes once to a stronger agent, which gets the first report', async () => {
+  const report = (label) => ({ slice_results: [{ id: 't1', status: 'partial', blocked_by: 'too_hard', handover: 'the lock order is cyclic', commit_sha: 'c0', files_touched: label === 'impl:t1' ? ['src/b.js'] : [], notes: '' }] })
+  const { out, calls, labels } = await run(APPROVED, { 'impl:t1': report, 'impl:t1:up': report })
+  assert.match(promptIn(calls, 'impl:t1'), /HARDER THAN ITS LEVEL/)
+  assert.equal(setIn(calls, 'impl:t1:up'), 'opus/xhigh')
+  assert.match(promptIn(calls, 'impl:t1:up'), /ALREADY TRIED THIS SLICE[\s\S]*the lock order is cyclic/)
+  assert.doesNotMatch(promptIn(calls, 'impl:t1:up'), /HARDER THAN ITS LEVEL/, 'there is no third agent')
+  assert.equal(labels.filter((l) => l.startsWith('impl:t1')).length, 2)
+  assert.deepEqual(out.auto.slices[0].handed_back, { slice: 't1', from: 'hard', to: 'critical', model: 'opus', effort: 'xhigh', why: 'the lock order is cyclic' })
+  assert.equal(out.metrics.by_level.levels.hard.handed_back, 1)
+  assert.ok(out.implementation.find((r) => r.slice === 't1').handed_back_by_first_agent)
+  assert.equal(out.footprint_violations.length, 1, 'what the FIRST agent touched outside its files still counts')
+  assert.match(promptIn(calls, 'adversary:r0'), /its first agent handed it back as too hard; reported partial \(too_hard\)/)
+})
+
+test('a critical slice handed back goes to fable; a slice that waits for a decision goes nowhere; a lost second agent keeps the first report', async () => {
+  const back = (blocked_by) => (label) => ({ slice_results: [{ id: label.split(':')[1], status: 'failed', blocked_by, files_touched: [], notes: 'n' }] })
+  const crit = { 'plan-doc': { ...table()['plan-doc'], tasks: [{ ...TASKS[0], risk: 'critical' }, TASKS[1]] } }
+  const a = await run(APPROVED, { ...crit, 'impl:t1': back('too_hard'), 'impl:t1:up': null, 'impl:t2': back('needs_decision') })
+  assert.equal(setIn(a.calls, 'impl:t1:up'), 'fable/high')
+  assert.ok(!a.labels.includes('impl:t2:up'))
+  assert.equal(a.out.implementation[0].impl.slice_results[0].status, 'failed')
+  assert.deepEqual(a.out.not_implemented, [])
+  const b = await run({ ...APPROVED, maxModel: 'opus' }, { ...crit, 'impl:t1': back('too_hard') })
+  assert.ok(!b.labels.includes('impl:t1:up'), 'nothing stronger than opus/xhigh is allowed, so nothing is sent')
+})
+
+test('with the orchestrator\'s slices a critical one or high stakes bring the second reviewer', async () => {
+  const args = { task: 'x', from: 'slices', maxUsd: 90 }
+  const plain = await run({ ...args, slices: SLICES })
+  assert.ok(!plain.labels.includes('requirements:r0'))
+  const crit = await run({ ...args, slices: [{ ...SLICES[0], risk: 'critical', risk_why: 'auth' }, SLICES[1]] })
+  assert.equal(setIn(crit.calls, 'requirements:r0'), 'opus/high')
+  assert.equal(setIn(crit.calls, 'adversary:r0'), 'opus/xhigh')
+  assert.equal(crit.out.auto.slices[0].why, 'auth')
+  const pinned = await run({ ...args, slices: [{ ...SLICES[0], risk: 'critical' }], reviewLenses: 1 })
+  assert.ok(!pinned.labels.includes('requirements:r0'))
+})
+
+test('the gate shows what was decided and what it costs, and approving it replays every call before it', async () => {
+  const gate = await run(BASE_ARGS, HIGH)
+  assert.equal(gate.out.stage, 'estimate')
+  assert.deepEqual(gate.out.auto.slices.map((s) => [s.id, s.level, s.model, s.effort]), [['t1', 'hard', 'opus', 'high'], ['t2', 'routine', 'sonnet', 'medium']])
+  assert.equal(gate.out.auto.stakes.level, 'high')
+  assert.equal(gate.out.estimate.breakdown['ahead:implement_routine'].effort, 'medium')
+  const go = await run(APPROVED, HIGH)
+  assert.deepEqual(go.calls.slice(0, gate.calls.length).map((c) => [c.prompt, c.opts]), gate.calls.map((c) => [c.prompt, c.opts]))
+  const pinnedLate = await run({ ...APPROVED, coder: 'opus' }, HIGH)
+  assert.deepEqual(pinnedLate.calls.slice(0, gate.calls.length).map((c) => [c.prompt, c.opts]), gate.calls.map((c) => [c.prompt, c.opts]), 'a coder pinned at the gate replays the documents')
+  const plainGate = await run(BASE_ARGS)
+  for (const pin of [{ codeJudge: 'fable' }, { coder: 'fable' }, { reviewLenses: 1 }]) {
+    const late = await run({ ...APPROVED, ...pin }, { 'probe:fable': { ok: true } })
+    assert.deepEqual(late.calls.slice(0, plainGate.calls.length).map((c) => [c.prompt, c.opts]), plainGate.calls.map((c) => [c.prompt, c.opts]), JSON.stringify(pin))
+    assert.equal(late.labels.filter((l) => l === 'probe:fable').length, pin.reviewLenses ? 0 : 1, 'a model pinned for the code is still probed before the build')
+  }
+  const no = await run({ ...APPROVED, coder: 'fable' }, { 'probe:fable': null })
+  assert.equal(no.out.stage, 'probe')
+  assert.match(no.out.error, /the caller named fable for the implementers/)
+  assert.ok(!no.labels.some((l) => l.startsWith('impl:')))
+})
+
+test('the profile row is the engine\'s own and never reaches agent()', async () => {
+  const { calls } = await run(APPROVED, HIGH)
+  for (const c of calls) assert.ok(!('row' in c.opts), c.label)
+})
+
+// ----- Auto-decide: what an independent review of it found (2026-12-22) ------
+const planWith = (tasks, over) => ({ ...table()['plan-doc'], tasks, ...(over || {}) })
+const planFinding = (over) => ({ id: 'F1', severity: 'major', where: 'Task 1', tasks: [1], claim: 'c', evidence: 'e', fix: 'f', disposition: 'folded', changed: 'ch', ...over })
+const planReview = (findings, over) => ({ status: 'issues_found', findings, commit_sha: 'p2', document_diff_stat: ' docs/plans/2026-09-11-x.md | 6 +-', summary: 's', ...(over || {}) })
+const replays = (again, before, n) => assert.deepEqual(again.calls.slice(0, n).map((c) => [c.prompt, c.opts]), before.calls.slice(0, n).map((c) => [c.prompt, c.opts]))
+
+test('a level the plan reviewer raised counts even when it reports no finding, because the plan is read again', async () => {
+  const { out, calls, labels } = await run(APPROVED, {
+    'plan-review:r1': { status: 'approved', findings: [], commit_sha: 'p2', summary: 'raised task 2' },
+    'plan-index': planWith([TASKS[0], { ...TASKS[1], risk: 'critical', risk_why: 'two writers' }], { commit_sha: 'p2' }) })
+  assert.ok(labels.includes('plan-index'))
+  assert.equal(setIn(calls, 'impl:t2'), 'opus/xhigh')
+  assert.equal(out.auto.slices[1].raised_because, 'the plan reviewer raised it')
+  assert.match(promptIn(calls, 'plan-review:r1'), /A level you raise is a finding of its own, `minor`/)
+  const same = await run(APPROVED, { 'plan-review:r1': { status: 'approved', findings: [], commit_sha: 'p1', summary: 'nothing' } })
+  assert.ok(!same.labels.includes('plan-index'), 'the writer\'s own commit is no new edit')
+})
+
+test('levels follow a task that the plan review renumbered', async () => {
+  const { out, calls } = await run(APPROVED, {
+    'plan-doc': planWith([{ ...TASKS[0], title: 'parser', risk: 'critical' }, { ...TASKS[1], title: 'readme' }]),
+    'plan-review:r1': planReview([planFinding({ severity: 'minor', tasks: [1] })]),
+    'plan-index': planWith([{ ...TASKS[1], n: 1, title: 'config', files: ['src/c.js'] }, { ...TASKS[0], n: 2, title: 'parser', risk: 'critical' }, { ...TASKS[1], n: 3, title: 'readme' }]) })
+  assert.deepEqual(out.auto.slices.map((x) => [x.title, x.level, x.raised_because]), [['config', 'routine', undefined], ['parser', 'critical', undefined], ['readme', 'routine', undefined]])
+  assert.match(promptIn(calls, 'plan-review:r1'), /Never renumber a task/)
+})
+
+test('fable is probed before the round that wants it, and the relaunch replays everything up to there', async () => {
+  const raise = { ...table()['spec-review:r1'], stakes: 'high', stakes_why: 'drops a table' }
+  const over = { 'spec-review:r1': raise, 'spec-review:r2': { status: 'approved', findings: [], commit_sha: '', summary: 'fine' }, 'probe:fable': null }
+  const a = await run({ ...APPROVED, docRounds: 2 }, over)
+  assert.deepEqual([a.out.ok, a.out.stage, a.labels[a.labels.length - 1]], [false, 'probe', 'probe:fable'])
+  assert.ok(!a.labels.includes('spec-review:r2'))
+  assert.equal(a.out.documents.spec_reviews[0].review.stakes, 'high', 'the round that ran is in the report')
+  const b = await run({ ...APPROVED, docRounds: 2, maxModel: 'opus' }, over)
+  replays(b, a, a.calls.length - 1)
+  assert.equal(setIn(b.calls, 'spec-review:r2'), 'opus/xhigh')
+})
+
+test('a lane that loses fable goes on at opus xhigh, never weaker than the agent it follows, and the report says what ran', async () => {
+  const crit = { 'plan-doc': planWith([{ ...TASKS[0], risk: 'critical' }, TASKS[1]]) }
+  const back = { 'impl:t1': { slice_results: [{ id: 't1', status: 'partial', blocked_by: 'too_hard', handover: 'h', files_touched: [], notes: '' }] } }
+  const a = await run(APPROVED, { ...crit, ...back }, { dead: ['fable'] })
+  assert.deepEqual(a.labels.filter((l) => l.startsWith('impl:t1')), ['impl:t1', 'impl:t1:up', 'impl:t1:up:fb-opus'])
+  assert.equal(setIn(a.calls, 'impl:t1:up:fb-opus'), 'opus/xhigh')
+  assert.ok(a.out.auto.lanes.includes('impl:t1:up: opus/xhigh (fallback from fable/high)'), a.out.auto.lanes.join(', '))
+  assert.deepEqual([a.out.auto.slices[0].handed_back.model, a.out.auto.slices[0].handed_back.effort], ['opus', 'xhigh'])
+  assert.deepEqual(a.out.models.implement_by_slice, { t1: 'opus', t2: 'sonnet' })
+  const b = await run(APPROVED, { ...crit, ...back })
+  assert.deepEqual(b.out.models.implement_by_slice, { t1: 'fable', t2: 'sonnet' }, 'who finished the slice, not who began it')
+  const fixed = await run({ ...APPROVED, auto: false, docJudge: 'fable', probeModels: false }, {}, { dead: ['fable'] })
+  assert.equal(setIn(fixed.calls, 'spec-review:r1:fb-opus'), 'opus/high', 'auto:false keeps v2.0.0\'s fallback')
+  assert.equal(fixed.out.models.doc_review, 'opus')
+  const pinned = await run({ ...APPROVED, docJudge: 'fable', effort: 'medium', probeModels: false }, {}, { dead: ['fable'] })
+  assert.equal(setIn(pinned.calls, 'spec-review:r1:fb-opus'), 'opus/medium')
+})
+
+test('a plan the slicer has to cut keeps the levels its review ended with', async () => {
+  const three = [1, 2, 3].map((n) => ({ ...TASKS[1], n, title: 't' + n, files: ['src/' + n + '.js'] }))
+  const { out, calls } = await run({ ...APPROVED, maxSlices: 2 }, { 'plan-doc': planWith(three),
+    'plan-review:r1': planReview([planFinding({ tasks: [3] })]),
+    'plan-index': planWith(three.map((t) => (t.n === 2 ? { ...t, risk: 'critical', risk_why: 'locks' } : t))),
+    slice: { shared_context: 'ctx', task_summary: 'b', uncovered: [], slices: [
+      { ...SLICES[0], tasks: [1, 2], risk: 'standard', risk_why: 'x' }, { ...SLICES[1], tasks: [3], risk: 'hard', risk_why: 'y' }] } })
+  assert.match(promptIn(calls, 'slice'), /Task 2 — t2 — [^\n]* — level critical: locks/)
+  assert.match(promptIn(calls, 'slice'), /Task 3 — t3 — [^\n]* — level standard/)
+  assert.deepEqual(out.auto.slices.map((x) => [x.level, x.rated]), [['critical', 'standard'], ['hard', undefined]])
+  assert.match(out.auto.slices[0].raised_because, /task 2/)
+})
+
+test('an effort pin still leaves the stronger model to hand a slice to', async () => {
+  const back = { 'impl:*': (l) => ({ slice_results: [{ id: l.split(':')[1], status: 'partial', blocked_by: 'too_hard', handover: 'h', files_touched: [], notes: '' }] }) }
+  const { calls } = await run({ ...APPROVED, effort: 'high' }, back)
+  assert.deepEqual(['impl:t1', 'impl:t1:up', 'impl:t2', 'impl:t2:up'].map((l) => setIn(calls, l)), ['opus/high', 'fable/high', 'sonnet/high', 'opus/high'])
+})
+
+test('a finding in a critical slice\'s file, or a critical one anywhere, gets the patcher at xhigh', async () => {
+  const review = (f) => ({ ...table()['adversary:r0'], findings: [{ id: 'F1', severity: 'major', claim: 'bug', failure_scenario: 'x', ...f }] })
+  const crit = { 'plan-doc': planWith([{ ...TASKS[0], risk: 'critical' }, TASKS[1]]) }
+  const at = async (f, over) => setIn((await run(APPROVED, { ...over, 'adversary:r0': review(f) })).calls, 'patch:r0:F1')
+  assert.equal(await at({ file: 'src/a.js', requirement: 'R2' }, crit), 'opus/xhigh', 'it names the routine slice\'s requirement and sits in the critical file')
+  assert.equal(await at({ file: 'src/b.js', requirement: 'R2' }, crit), 'opus/high')
+  assert.equal(await at({ file: 'src/b.js', severity: 'critical' }), 'opus/xhigh')
+})
+
+test('a plan with code carries the levels in the file too, where the index reads them', async () => {
+  const { calls } = await run({ ...BASE_ARGS, planStyle: 'code' })
+  for (const l of ['plan-doc']) assert.match(promptIn(calls, l), /\*\*Risk:\*\*[\s\S]*critical: adversarial or unbounded input/)
+  assert.match(promptIn(calls, 'plan-review:r1'), /A level you raise is a finding of its own/)
+  const contract = await run(BASE_ARGS)
+  assert.match(promptIn(contract.calls, 'plan-doc'), /\*\*Risk:\*\*[\s\S]*critical: adversarial or unbounded input/)
+  assert.equal(promptIn(contract.calls, 'plan-doc').split('**Risk:**').length, 2, 'said once')
+})
+
+test('a slice its author did not finish and no review finding mentions makes the run not ok', async () => {
+  const partial = { 'impl:t2': { slice_results: [{ id: 't2', status: 'partial', blocked_by: 'outside', files_touched: [], notes: 'the API is down' }] } }
+  const clean = { ...table()['adversary:r0'], clean: true, findings: [] }
+  const a = await run(APPROVED, { ...partial, 'adversary:r0': clean })
+  assert.equal(a.out.ok, false)
+  assert.match(a.out.not_ok.join(' | '), /not finished by their own report[^|]*t2/)
+  const b = await run(APPROVED, { ...partial, 'adversary:r0': { ...clean, clean: false, findings: [{ id: 'F1', severity: 'major', file: 'src/b.js', claim: 'half', failure_scenario: 'x' }] } })
+  assert.equal(b.out.ok, true, 'the finding was patched and the re-review found nothing: ' + b.out.not_ok.join(' | '))
+})
+
+test('auto:false: the plan review raises nothing, the reviewer count is fixed, and arguments it does not read are named', async () => {
+  const over = { 'plan-review:r1': planReview([1, 2, 3].map((i) => planFinding({ id: 'F' + i, tasks: [2] }))), 'plan-index': planWith(TASKS) }
+  const a = await run({ ...APPROVED, auto: false, stakes: 'high', maxModel: 'opus' }, over)
+  assert.equal(setIn(a.calls, 'impl:t2'), 'sonnet/high')
+  assert.ok(a.logs.some((l) => /ignoring stakes and maxModel: auto is off/.test(l)))
+  const s = await run({ task: 'x', from: 'slices', maxUsd: 90, auto: false, slices: [{ ...SLICES[0], risk: 'critical' }] })
+  assert.ok(!s.labels.includes('requirements:r0'))
+})
+
+test('a pin that names fable is probed, and a session without fable is told the whole way out at once', async () => {
+  for (const pin of [{ docWriter: 'fable' }, { docJudge: 'fable' }]) {
+    const r = await run({ ...BASE_ARGS, ...pin }, { 'probe:fable': { ok: true } })
+    assert.ok(r.labels.indexOf('probe:fable') >= 0 && r.labels.indexOf('probe:fable') < r.labels.indexOf('recon'), JSON.stringify(pin))
+  }
+  const c = await run({ ...APPROVED, coder: 'fable' }, { 'probe:fable': null })
+  assert.match(c.out.error, /without that pin and with maxModel:'opus'/)
+})
+
+test('the estimate prices what each lane will really run on', async () => {
+  const est = async (over, args) => (await run({ ...BASE_ARGS, ...args }, over)).out.estimate.breakdown
+  const crit = await est({ 'plan-doc': planWith([{ ...TASKS[0], risk: 'critical' }, { ...TASKS[1], risk: 'standard' }]) })
+  const plain = await est({ 'plan-doc': planWith([TASKS[0], { ...TASKS[1], risk: 'hard' }]) })
+  const perToken = (l) => l.out_mtok
+  assert.ok(Math.abs(perToken(crit['ahead:implement_critical']) / (perToken(plain['ahead:implement_hard']) / 2) - 1.5 * 1.25 / 0.95) < 0.05, 'a critical slice is bigger and thinks harder')
+  assert.deepEqual([crit['ahead:patch'].effort, plain['ahead:patch'].effort], ['xhigh', 'high'])
+  const high = await est(HIGH)
+  assert.ok(high['done:doc_review'].out_mtok > 2 * plain['done:doc_review'].out_mtok, 'fable writes more than twice what opus does in a document review')
+  assert.deepEqual([plain['done:doc_review'].measured, plain['done:plan_review'].measured], [true, false], 'nobody has measured the review of a contract')
+  const asked = await est({ spec: { ...table().spec, open_questions: [{ id: 'q', question: 'q', options: [{ option: 'a', consequence: 'b' }], recommended: 'a', why: 'w' }] } }, { answers: { 'spec:q': 'a' } })
+  assert.ok(asked['done:answers'])
+})
+
+test('the editor and the author of the owner\'s answers follow the stakes, on opus', async () => {
+  const q = { ...table().spec, open_questions: [{ id: 'q', question: 'q', options: [{ option: 'a', consequence: 'b' }], recommended: 'a', why: 'w' }] }
+  const at = async (stakes) => {
+    const { calls } = await run({ ...APPROVED, stakes, answers: { 'spec:q': 'a' } }, { spec: q, 'probe:fable': { ok: true },
+      'spec-review:r1': { ...table()['spec-review:r1'], commit_sha: 's1' }, 'spec-edit:r1': { commit_sha: 's3', document_diff_stat: ' docs/specs/2026-09-11-x.md | 4 ++--', summary: 's' } })
+    return ['spec-edit:r1', 'spec-answers'].map((l) => setIn(calls, l))
+  }
+  assert.deepEqual(await at('high'), ['opus/high', 'opus/high'])
+  assert.deepEqual(await at('low'), ['opus/medium', 'opus/medium'])
+})
+
+test('a small low-stakes run has one first reviewer, and no slice is sent up when the token budget is nearly gone', async () => {
+  const small = await run({ ...APPROVED, stakes: 'low' })
+  assert.ok(!small.labels.includes('requirements:r0'))
+  const back = { 'impl:t1': { slice_results: [{ id: 't1', status: 'partial', blocked_by: 'too_hard', handover: 'h', files_touched: [], notes: '' }] } }
+  let left = 1e6
+  const broke = await run(APPROVED, { 'impl:t1': () => { left = 1000; return back['impl:t1'] } }, { budget: { total: 1e6, spent: () => 1e6 - left, remaining: () => left } })
+  assert.ok(broke.labels.includes('impl:t1') && !broke.labels.includes('impl:t1:up'))
+  assert.ok(broke.logs.some((l) => /handed back as too hard, but the token budget is nearly gone/.test(l)))
+})
+
+test('the prompts ask for what the tables need', async () => {
+  const { calls } = await run(APPROVED, { recon: { ...RECON, stakes: 'normal', stakes_why: 'a visible bug' }, 'impl:t2': null,
+    'impl:t1': { slice_results: [{ id: 't1', status: 'done', files_touched: [], notes: '', least_sure: 'src/a.js:9, an empty name' }] } })
+  assert.match(promptIn(calls, 'recon'), /THE STAKES\. What would a mistake in this task cost/)
+  assert.match(promptIn(calls, 'spec-review:r1'), /The run is rated `normal`\s+so far \(a visible bug\)/)
+  assert.match(promptIn(calls, 'adversary:r0'), /least sure of: src\/a\.js:9, an empty name/)
+  assert.match(promptIn(calls, 'adversary:r0'), /t2 \(src\/b\.js\) — its implementer returned nothing/)
+  const sliced = await run(SLICED)
+  assert.match(promptIn(sliced.calls, 'slice'), /routine: mechanical[\s\S]*critical: adversarial or unbounded input/)
 })

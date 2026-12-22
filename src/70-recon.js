@@ -41,10 +41,45 @@ if (PROBE_MODELS) {
       probes: Object.fromEntries(probeModels.map((m, i) => [m, probes[i]])),
     }
   }
+  spentLanes.push(...probeModels.map((m) => ({ row: 'probe', model: m, effort: 'low' })))
   const declined = probeModels.filter((m, i) => probes[i].ok !== true)
   log('probe: ' + probeModels.join(' and ') + ' answered' + (declined.length
     ? ' (' + declined.join(' and ') + ' answered ok:false — read the probe as conflicting with the relayed request; an answer is the proof, so the run goes on)'
     : ''))
+}
+
+// Fable is probed when auto first wants it for a lane, not before: most runs never do. An
+// account without it must not find out inside that lane. The lane would fall back to Opus,
+// but a resume replays only up to the first call that failed, so every later pause would
+// pay for that lane and all after it again. So the run stops here, before the lane, and
+// says how to go on. Returns the early-return object, or null when Fable answers or the
+// lane does not want it.
+let fableStop = null
+let fableAsked = !PROBE_MODELS || PRIMARY_MODELS.includes('fable')
+async function fableLost(job, key) {
+  if (settingFor(job, key).model !== 'fable') return null
+  if (fableAsked) return fableStop
+  fableAsked = true
+  const p = await agent(PROBE_PROMPT, typed({ label: 'probe:fable', phase: 'Probe', model: 'fable', effort: 'low', schema: PROBE_SCHEMA }))
+    .catch((e) => ({ error: String(e.message || e).slice(0, 160) }))
+  spentLanes.push({ row: 'probe', model: 'fable', effort: 'low' })
+  if (probeAnswered(p)) return null
+  log('PROBE FAILED — fable: ' + ((p && p.error) || 'returned nothing'))
+  const lanes = { doc_review: 'the document reviews', hunt: 'the defect hunt', trace: 'the reviews of the diff', implement: 'the implementers', patch: 'the patchers' }[job]
+  const said = (p && p.error) || 'it returned nothing'
+  fableStop = {
+    ok: false,
+    stage: 'probe',
+    error: (PIN_OF[job] === 'fable'
+      ? 'the caller named fable for ' + lanes + ', and this session cannot use it: ' + said + '. Relaunch with the SAME script and resumeFromRunId, without that pin and with maxModel:\'opus\''
+      : 'the stakes of this run are high' + (stakes.why ? ' (' + stakes.why + ')' : '') + ', so auto wants Fable for ' + lanes + ', and this session cannot use it: ' + said +
+        '. Relaunch with the SAME script, resumeFromRunId and args identical plus maxModel:\'opus\'; Opus then does those lanes at xhigh') +
+      '. Everything so far replays from cache.',
+    auto: autoReport(),
+    recon: recon,
+    documents: documentsReport(),
+  }
+  return fableStop
 }
 
 // Every ecosystem names its own verification differently, and the repo — not
@@ -152,8 +187,13 @@ const recon = await callAgent(
         '   what the idea already states, and never ask what a careful colleague would decide alone.',
       ].join('\n')
       : ''),
+    '',
+    'LAST. THE STAKES. What would a mistake in this task cost if it shipped? Rate it in `stakes` after you have seen where',
+    'the task lands, and say in `stakes_why` what exactly would be lost, leaked or broken. It decides how strong the',
+    'reviewers of this run are. High needs a loss you can name: stored data rewritten or deleted, money charged wrongly,',
+    'access given or taken, an interface outside users already rely on, a step nobody can undo.',
   ].join('\n'),
-  { label: 'recon', phase: 'Recon', model: LIGHT, effort: EFFORT, schema: RECON_SCHEMA }
+  { label: 'recon', phase: 'Recon', model: LIGHT, effort: EFFORT_PIN || 'high', row: 'recon', schema: RECON_SCHEMA }
 )
 
 if (!recon) {
@@ -192,6 +232,8 @@ if (recon.is_trunk === true && !ALLOW_TRUNK) {
     recon: recon,
   }
 }
+
+rateStakes(recon.stakes, recon.stakes_why, 'recon')
 
 const BASE = String(recon.head_sha).trim()
 const CHECK_CMD = TEST_CMD || String(recon.primary_check_cmd || '').trim()

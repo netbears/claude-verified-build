@@ -94,8 +94,8 @@ if (FROM !== 'slices' && (SHARED_CONTEXT_IN || TASK_SUMMARY_IN)) log('ignoring a
 const MAX_PATCH_PER_ROUND = 15
 // One patcher takes every finding of a group that shares a file, up to this many.
 const MAX_FINDINGS_PER_PATCHER = 5
-// The two pinned tiers. LIGHT does the mechanical lanes (recon, the plan index) and the
-// slices marked routine; JUDGE cuts slices when no plan did.
+// The two tiers every run uses. LIGHT does the mechanical lanes (recon, the plan index)
+// and the routine slices; JUDGE is what the thinking lanes start from.
 const LIGHT = 'sonnet'
 const JUDGE = 'opus'
 // A value the engine does not know is refused OUT LOUD and the default stands: a typo
@@ -109,29 +109,26 @@ function pickModel(raw, dflt, what, extra) {
   log('ignoring ' + what + ':"' + m + '" — not one of ' + [...(extra || []), ...MODEL_ALIASES].join(' / ') + '; that lane stays on ' + dflt)
   return dflt
 }
-// The five DOCUMENT lanes: spec writer, plan writer, both document reviewers, and the
-// author that records the owner's answers. The writer moved to Opus in v2.0.0: with the
-// code gone from the plan, an Opus contract costs about half of what the Sonnet plan did.
-const DOC_WRITER = pickModel(input.docWriter, 'opus', 'docWriter')
-const DOC_JUDGE = pickModel(input.docJudge, JUDGE, 'docJudge')
-// Who writes the code. 'auto' (default) routes by the risk each slice declares: `routine`
-// goes to Sonnet, anything else — including a slice that declares nothing — to Opus, since
-// the implementer now does the thinking a plan full of code used to do. A model name puts
-// every implementer and patcher on it. Patchers are on Opus under 'auto': a patch lands
-// in code that just failed a review, which is never routine.
+// Pins. Every lane's model is 'auto' unless the caller names one: src/05-auto.js then picks
+// it from what the agents say about the work. A pin holds for its lanes in the whole run.
+// docWriter: the spec and the plan writer. docJudge: both document reviewers, the editor
+// sent after one, and the author that records the owner's answers. coder: every implementer
+// and patcher. codeJudge: every review of the diff.
+const DOC_WRITER = pickModel(input.docWriter, 'auto', 'docWriter', ['auto'])
+const DOC_JUDGE = pickModel(input.docJudge, 'auto', 'docJudge', ['auto'])
 const CODER = pickModel(input.coder, 'auto', 'coder', ['auto'])
-const PATCHER = CODER === 'auto' ? 'opus' : CODER
-function coderFor(slice) {
-  if (CODER !== 'auto') return CODER
-  return slice && slice.risk === 'routine' ? LIGHT : 'opus'
-}
-// Who attacks the diff (both first reviews and the re-review).
-const CODE_JUDGE = pickModel(input.codeJudge, JUDGE, 'codeJudge')
+const CODE_JUDGE = pickModel(input.codeJudge, 'auto', 'codeJudge', ['auto'])
+// One effort for every lane, or null: each lane's own. (The probe and the plan index are
+// on low either way.)
+const EFFORT_PIN = ['low', 'medium', 'high', 'xhigh', 'max'].includes(input.effort) ? input.effort : null
+if (input.effort != null && input.effort !== 'auto' && !EFFORT_PIN) log('ignoring effort:' + JSON.stringify(input.effort) + ' — not one of low / medium / high / xhigh / max / auto')
+// What a mistake in this run would cost, when the caller already knows: low, normal, high.
+const STAKES_PIN = ['low', 'normal', 'high'].includes(input.stakes) ? input.stakes : null
+if (input.stakes != null && input.stakes !== 'auto' && !STAKES_PIN) log('ignoring stakes:' + JSON.stringify(input.stakes) + ' — not one of low / normal / high / auto')
 // How many agents make the first review: 2 = one traces every requirement to code and a
-// test, the other hunts defects and runs the check, in parallel. 1 = one agent does both,
-// the default when the orchestrator wrote the slices: there is no spec whose requirements
-// could have got lost on the way, and a second reviewer is a third of a small run's cost.
-const REVIEW_LENSES = [1, 2].includes(Number(input.reviewLenses)) ? Number(input.reviewLenses) : (FROM === 'slices' ? 1 : 2)
+// test, the other hunts defects and runs the check, in parallel. 1 = one agent does both.
+// null = lensesFor() decides once the slices are known.
+const LENSES_PIN = [1, 2].includes(Number(input.reviewLenses)) ? Number(input.reviewLenses) : null
 // What the plan holds. 'contract' (default): requirements, interfaces, behaviours, tests
 // by name, wiring; no code bodies. 'code': the superpowers plan with complete code, what
 // every run before v2.0.0 did. Measured over 77 plans: the code in a plan was 1.2 to 1.4
@@ -145,16 +142,17 @@ const TRACK_DOCS_IN = typeof input.trackDocs === 'boolean' ? input.trackDocs : n
 // The agent type every lane runs as: a worker with the handful of tools the lanes use. The
 // default workflow agent starts with about 47,000 tokens of tool, skill and connector
 // listings, which every turn re-reads (18% of all spend over 117 runs); this one starts
-// with well under half of that and still gets the repo's CLAUDE.md. '' or false = the
+// with about half of that and still gets the repo's CLAUDE.md. '' or false = the
 // default agent. A type that is not installed stops the run at the probe with a message
 // that says so. It is never swapped silently: a resume replays only up to the first call
 // that failed, so a swallowed failure at the probe would make every resume pay for the
 // documents again.
 const AGENT_TYPE = input.agentType === false ? '' : String(input.agentType == null ? 'verified-build-worker' : input.agentType).trim()
-// Every model this run will use as a PRIMARY, in a stable order: what the probe phase
-// checks and what the estimate prices its probes at.
-const PRIMARY_MODELS = [...new Set([LIGHT, JUDGE, DOC_WRITER, DOC_JUDGE, PATCHER, CODE_JUDGE])]
-const EFFORT = ['low', 'medium', 'high', 'xhigh', 'max'].includes(input.effort) ? input.effort : 'high'
+// The models the front of the run is certain to use, in a stable order: what the probe
+// phase checks. Fable gets a probe of its own the moment auto wants it, or at the cost gate
+// when the caller named it for the code (fableLost): a pin added at that gate must not put a
+// new call at the front of the run, because a resume replays only the unchanged start.
+const PRIMARY_MODELS = [...new Set([LIGHT, JUDGE, DOC_WRITER, DOC_JUDGE])].filter((m) => m !== 'auto')
 // One trivial call per primary model before anything is spent. On an API-key (non-
 // subscription) account a model alias may be disabled for the organisation, and the
 // engine would otherwise discover that fifteen agents deep as a wall of nulls.

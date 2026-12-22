@@ -6,7 +6,8 @@ one engine both drive, and the agent type its lanes run as
 token profile. This is how to make one without breaking the copies that run it.
 
 The engine file is **built**. Its source is the parts under `src/`, one per concern —
-`10-knobs.js` (args → constants), `20-lanes.js` (`callAgent`, fallbacks, waves),
+`05-auto.js` (the tables that turn a rating into a model and an effort, and the rules for
+raising one), `10-knobs.js` (args → constants), `15-decide.js` (what this run decided), `20-lanes.js` (`callAgent`, fallbacks, waves),
 `30-schemas.js`, `40-doctrine.js`, `50-helpers.js` (the pure functions the helper tests
 pull out), `60-estimate.js` (the token profile and prices), then one part per phase
 (`70-recon.js`, `80-documents.js`, `90-slice.js`, `92-implement.js`, `94-review.js`,
@@ -49,6 +50,13 @@ part, never the built file — `check.sh` fails when the two disagree.
 - **No clock, no randomness.** `Date.now()`, `new Date()` and `Math.random()` throw inside
   a Workflow script because they would break resume. Today's date comes from Recon
   (`date -I`); anything random is varied by index.
+- **Agents rate, the table picks.** No prompt asks an agent which model or effort to use, and no
+  lane names one itself: it calls `settingFor(job, key)`. (Recon and the plan index are the
+  exceptions: mechanical, always on Sonnet.) A model in a lane's options that did
+  not come from there is one no pin reaches and no estimate prices. A decision may depend on
+  the arguments and on what agents returned, on nothing else, or a resume decides differently.
+- **Ratings only go up, and checks are never skipped.** Auto changes who does a job and how hard
+  they think. A reviewer below `high` fails a test.
 - **Cache-safe pauses.** A resume replays every `agent()` call whose prompt and options are
   unchanged. So a prompt that runs *before* a pause must never contain the thing the pause
   collects (an owner's answer, an approval), or the resume re-runs it at full cost. Put
@@ -86,11 +94,16 @@ part, never the built file — `check.sh` fails when the two disagree.
   `maxSlices`) were set from measured runs. Change them with a measurement, and write the
   measurement into the main `SKILL.md`'s "Tuned from 117 runs" section so the next person
   knows why. The `metrics` block of every result is made for that comparison.
-- **The token profile** (`PROFILE` in the engine) feeds the cost gate. Rows marked
-  `measured:false` are assumptions; replace them with figures reconstructed from real
+- **The auto-decide tables** (`src/05-auto.js`). The words of `LEVEL_RULE` and `STAKES_ITEM` are
+  what the ratings were measured with: change them and the figures beside them stop holding. To
+  move a row, collect `metrics.by_level` over enough runs to see it (the hard level gives about
+  one finding in five slices) and compare like with like: same level, both settings.
+- **The token profile** (`PROFILE` in the engine) feeds the cost gate. A line is
+  `measured` when its row's `on` lists the model and the effort is `high`; the rest are
+  assumptions, `EFFORT_TOKENS` included. Replace them with figures reconstructed from real
   transcripts (`agent-*.jsonl` under the workflow's transcript directory carry per-turn
   `usage`; one API response can span several lines, so count each message id once) and
-  flip the flag.
+  add the model to `on`.
 - **Prices** (`DEFAULT_PRICES`) are Anthropic first-party list prices with a cache date in the
   comment. Update the date when you update the numbers.
 
