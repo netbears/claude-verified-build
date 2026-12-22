@@ -1,5 +1,66 @@
 # Changelog
 
+## v2.0.0 — 2026-12-22
+
+**The plan no longer holds the code; requirements are counted; two reviewers attack the diff.**
+Drawn from 117 runs of v1.x on four repos (20 November to 22 December 2026; 1,848 agents,
+USD 3,861 at list prices). The plan and its review were 57% of all spend, the code in a plan
+was 1.2 to 1.4 times the size of the merged diff, and a quarter to a third of the plan
+reviews' major findings were bugs in that code. The design itself was worth having: 0.66
+blocking findings per slice at the first review without one, 0.09 to 0.43 with one. The
+figures and their limits are in the main skill under "Tuned from 117 runs". No v2 run has
+been measured yet.
+
+Changed:
+
+- **`planStyle:'contract'` is the default.** A plan is a requirement ledger, global
+  constraints, a file map, and per task its interfaces, behaviours, wiring, tests, the tests
+  it will trip, risk and "done". No code bodies, no scratch builds, no test runs while
+  planning. `planStyle:'code'` is the old plan.
+- **Requirements have ids and the engine counts them.** The spec numbers them, the plan maps
+  each to a task, the engine hands every gap to the plan reviewer, and one still open when
+  building starts is in `plan.uncovered` and makes the run not ok. One left to a later step
+  with a reason is in `plan.notes`.
+- **No slicer lane for a plan the engine wrote.** One task is one slice, converted by the
+  engine (`plan.source:'plan'`). The slicer remains for `from:'plan'`, for omitted `slices`,
+  and for a plan with more tasks than `maxSlices`.
+- **Models.** The document writers moved from Sonnet to Opus. Hard slices (and any without a
+  label) are written by Opus, routine ones by Sonnet, patches by Opus: new knob `coder`
+  (`auto` by default). New knob `codeJudge` for the reviews of the diff. `docModels:better`
+  now means `docJudge:'fable'`, since the writer is on Opus already.
+- **The first review is two agents in parallel**: a requirement trace that returns
+  `coverage`, and a defect hunt that runs the check. A requirement marked partial or missing
+  becomes a finding even when no finding was written. A lost half makes the run not ok unless
+  a full re-review followed. `reviewLenses:1` is one agent for both, and the default when the
+  orchestrator wrote the slices.
+- **One patcher per group of findings that share files**, up to five, instead of one per
+  finding. It has to look for the same cause elsewhere and re-run what worked before. (Of 90
+  blocking findings left after 71 patch rounds, 55 were new, and 39 of those were in files the
+  patches had just changed.) `PATCH_SCHEMA` returns `results[]`, one per finding.
+- **The lanes run as `verified-build-worker`**, a fourth installed file. Measured in an empty
+  directory: 12,900 tokens at the start of an agent instead of 40,900. A session that does not
+  know the type stops at the probe with a message that says what to do; `agentType:''` goes
+  back to the default agent. It is never swapped silently, because a resume replays only up to
+  the first call that failed.
+- **Documents can stay out of git** (`trackDocs`). Recon decides when it is unset: in a public
+  repo without such documents, or one whose tests refuse tracked plans, they go to
+  `.verified-build/`, and a fold-in is proved by the file's sha256.
+- **No review ids in commit messages.** The patch prompt used to ask for them, and they ended
+  up in public history.
+- **Prices** are those of 22 December 2026. Fable's cache reads now cost what Opus's do.
+- **The token profile** is measured over the 117 runs; lanes whose job changed are marked
+  `measured:false`. The small skill's `maxUsd` default went from 60 to 30.
+- New in the result: `metrics`, `first_review`, `models.implement_by_slice`, `models.patch`,
+  `models.agent_type`, `documents.tracked`, and `deviations` / `not_done` per implementer.
+
+Folded back from an installed copy: the gate is the fast check and never the slow full suite,
+do not `cd` the session while a run is live, and leftovers get targeted tests per fix with the
+full suite once at the end.
+
+Upgrading: finish or abandon paused runs first. Nearly every prompt changed, so a resume of a
+v1 run on this engine replays nothing. A run in flight keeps the script it was
+started with. Restart sessions after the install.
+
 ## v1.8.1 — 2026-09-26
 
 **The probe counts any answer as proof the model is usable; it no longer requires the

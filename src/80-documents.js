@@ -1,18 +1,31 @@
 // ---------------------------------------------------------------------------
 // The documents. Today's date and the docs layout come from Recon (the engine
-// has no clock). A document writer WRITES and COMMITS its file; a reviewer is
-// read-only and returns findings with evidence; a fold-in agent judges each
-// finding, edits the document, commits, and returns what it folded and what it
-// refuted. One review round per document by default (docRounds).
+// has no clock). A writer writes its file; one reviewer attacks it with evidence, folds
+// in what survives its own check and proves the file changed. One review round per
+// document by default (docRounds). The plan is a contract (PLAN_STYLE): what must be true
+// and where, never the code, which the implementers write once and run.
 // ---------------------------------------------------------------------------
 const TODAY = /^\d{4}-\d{2}-\d{2}$/.test(String(recon.today || '')) ? String(recon.today) : 'undated'
 if (TODAY === 'undated') log('WARNING: recon did not report today\'s date; documents will be named undated-<slug>.md — rename them before merging')
 const DOCS_LAYOUT = String(recon.docs_layout || '').trim()
-const SPEC_DIR = SPEC_DIR_IN || (/(docs\/[\w./-]*specs)/.exec(DOCS_LAYOUT) || [null, 'docs/specs'])[1]
-const PLANS_DIR = PLANS_DIR_IN || (/(docs\/[\w./-]*plans)/.exec(DOCS_LAYOUT) || [null, 'docs/plans'])[1]
+// An explicit trackDocs wins over what Recon found. Untracked documents live in a folder
+// that ignores itself, so `git status` stays clean and nothing can commit them by a sweep.
+const TRACK_DOCS = TRACK_DOCS_IN !== null ? TRACK_DOCS_IN : recon.docs_untracked !== true
+const SPEC_DIR = SPEC_DIR_IN || (TRACK_DOCS ? (/(docs\/[\w./-]*specs)/.exec(DOCS_LAYOUT) || [null, 'docs/specs'])[1] : '.verified-build/specs')
+const PLANS_DIR = PLANS_DIR_IN || (TRACK_DOCS ? (/(docs\/[\w./-]*plans)/.exec(DOCS_LAYOUT) || [null, 'docs/plans'])[1] : '.verified-build/plans')
+if (!TRACK_DOCS && (FROM === 'idea' || FROM === 'spec')) {
+  log('documents stay out of git: ' + (TRACK_DOCS_IN === false ? 'trackDocs:false' : 'recon: ' + (recon.docs_untracked_why || 'committing them here would do harm')) +
+    ' — they are in .verified-build/; copy them somewhere durable before the checkout goes')
+}
 const COMMIT_RULES = 'Commit in this repo\'s own convention' + (recon.conventions ? ' (its stated conventions: ' + recon.conventions.slice(0, 1500) + ')' : '') + '. Do NOT push.'
+// How a document lane finishes: a commit, or, for documents that stay out of git, the
+// file's sha256 in the same field.
+const DOC_SAVE_RULES = TRACK_DOCS ? COMMIT_RULES
+  : 'DO NOT COMMIT THE DOCUMENT and never `git add` it: this repo must not hold it. Make sure `.verified-build/.gitignore` exists and\n' +
+    '  contains the single line `*`, so git ignores the folder. In `commit_sha` report the first field of `sha256sum <the document>`,\n' +
+    '  run after your last edit.'
 
-const documents = { from: FROM, spec: null, spec_reviews: [], plan: null, plan_reviews: [], decisions: [], questions: [], answers: ANSWERS }
+const documents = { from: FROM, tracked: TRACK_DOCS, spec: null, spec_reviews: [], plan: null, plan_reviews: [], decisions: [], questions: [], answers: ANSWERS }
 // Declared here, before the helpers that read them, so a pause at the spec stage can
 // report both without tripping over a `let` further down that has not run yet.
 let SPEC_PATH = SPEC_PATH_IN || (FROM === 'spec' && looksLikePath(TASK) ? TASK.trim() : '')
@@ -89,7 +102,7 @@ async function applyAnswers(stage, docPath, questions) {
       '- Keep the document whole and consistent afterwards; no placeholder may survive.',
       '- Record every answer in the "Decisions taken without the owner" table\'s neighbour: a table titled',
       '  "Decisions taken by the owner" (question, decision, date ' + TODAY + ').',
-      '- ' + COMMIT_RULES,
+      '- ' + DOC_SAVE_RULES,
     ].join('\n'),
     { label: stage + '-answers', phase: docPhase(stage), model: DOC_JUDGE, effort: EFFORT, schema: FOLD_SCHEMA }
   )
@@ -119,7 +132,7 @@ function docLaneLost(kind, rounds) {
     ? 'the ' + kind + ' review of round ' + lost.round + ' never reached the document: ' + lost.why + '; '
     : 'the ' + kind + ' ' + lost.lost + ' of round ' + lost.round + ' returned nothing after its fallback; '
   return { ok: false, stage: kind + '-review', error: what +
-    'the ' + kind + ' is committed but ' + (lost.lost === 'reviewer' ? 'unreviewed' : 'its review is not folded in') + '. Nothing was sliced or implemented. Relaunch to retry.',
+    'the ' + kind + ' is written but ' + (lost.lost === 'reviewer' ? 'unreviewed' : 'its review is not folded in') + '. Nothing was sliced or implemented. Relaunch to retry.',
     recon, documents: documentsReport(), lane_errors: laneErrors }
 }
 
@@ -132,9 +145,9 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
     phase(docPhase(kind))
     const review = await callAgent(
       [
-        'You are the ADVERSARIAL REVIEWER of a ' + (kind === 'spec' ? 'design spec' : 'implementation plan') +
+        'You are the ADVERSARIAL REVIEWER of ' + (kind === 'spec' ? 'a design spec' : 'an implementation plan') +
         ', and then its EDITOR. First refute the claim that it is complete, consistent and ready for the next',
-        'stage; then EDIT THE DOCUMENT YOURSELF to fold in what held, and commit. Findings you only list are not',
+        'stage; then EDIT THE DOCUMENT YOURSELF to fold in what held, and ' + (TRACK_DOCS ? 'commit' : 'save it') + '. Findings you only list are not',
         'a review: the next stage reads the file, not your report. A clean verdict you cannot defend is worse',
         'than a false alarm; a finding without evidence is noise.',
         '',
@@ -150,6 +163,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
             '- Completeness: TODOs, placeholders, TBDs, incomplete sections, a decision the document dodges.',
             '- Consistency: internal contradictions, conflicting requirements, an architecture that does not match the features.',
             '- Clarity: a requirement ambiguous enough that someone would build the wrong thing.',
+            '- Requirement ids: does everything the build must deliver carry its own id, with exact values, one thing per id?',
             '- Scope: focused enough for ONE plan; unrequested features; over-engineering (YAGNI); and the other',
             '  direction — a place the change must reach that the spec forgot (a second UI, a second caller, a report).',
             '- Reality: does the spec\'s account of the CURRENT code match the tree? Open the files it names and',
@@ -159,28 +173,54 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
             'Calibration: flag only what would cause a flawed plan. Wording, style and "less detailed than',
             'other sections" are not findings.',
           ].join('\n')
-          : [
-            'PART 1 — REVIEW. WHAT TO CHECK (the superpowers plan reviewer, sharpened by what plan reviews caught):',
-            '- Completeness: TODOs, placeholders, incomplete tasks, missing steps, "similar to Task N".',
-            '- Spec alignment: every spec requirement maps to a task; no major scope creep; every "Global',
-            '  Constraint" copied verbatim from the spec.',
-            '- Buildability against the REAL tree, BY READING AND COMPILING — this is where plan reviews earn their keep:',
-            '    * every `Modify: path:lines` range: open the file and check the range holds the code the task edits;',
-            '    * every fenced code block: parse/compile it where the language allows (`python -m py_compile`,',
-            '      `node --check`, `tofu validate` … on a copy in a temp file); a block shown in context may need a wrapper — say which;',
-            '    * every test the plan gives: do the fixtures, helpers and imports it uses exist (grep them)? would its',
-            '      Step 2 really fail red for the stated reason, and its Step 4 really go green?',
-            '    * every Consumes/Produces signature: does the name defined in one task match its use in another?',
-            '    * the file-overlap table: does it match every task\'s Files list? are the chains short?',
-            '  DO NOT run the test suite, a task\'s tests, or the check command, and do NOT create a worktree or',
-            '  splice a task in. Every task is implemented a phase later by a fresh agent that runs its tests red',
-            '  and green for real, and a reviewer then re-runs the check on the whole; a test run here is paid',
-            '  twice. (Measured: a plan review that spliced tasks into a worktree took 22 minutes and 77 tool calls;',
-            '  its findings were ones the implementers would have hit in their own red-green cycle.)',
-            '- Task decomposition: clear boundaries; steps actionable; a test cycle per task.',
-            '- Sequencing: tasks in an order where each one\'s Consumes already exists.',
-            'Calibration: flag only what would cause an implementer to build the wrong thing or get stuck.',
-          ].join('\n')),
+          : PLAN_STYLE === 'contract'
+            ? [
+              'PART 1 — REVIEW. The plan is a CONTRACT: it says what must be true and where, and leaves the code to the',
+              'engineer who builds each task. Most of what a plan review is worth is found by reading the SPEC and the TREE,',
+              'not the plan. WHAT TO CHECK, in this order:',
+              '- The ledger against the spec. Go through the SPEC from the top, not the ledger, and tick off every behaviour,',
+              '  limit, message, document and constraint, including those in tables, test claims and decision lists. One that is',
+              '  not in "## Requirements" is a finding. So is a row whose task does not deliver it, one marked as left outside',
+              '  the build without a sound reason, and one the plan quietly narrowed or changed.',
+              '- Behaviour. For each task, which input or state would a careful attacker, a large customer or a bad day bring',
+              '  that no Behaviour line covers? Past a limit, a dependency down or slow, two writers at once, a retry after half',
+              '  the work, hostile or enormous input, old data in the new code. And what works today that this would change?',
+              '- Reality. Open every cited file and line range; check that every name in Interfaces, Wiring and Tests exists or',
+              '  is produced by an earlier task, spelled the same. A design that rests on a wrong reading of the code is the',
+              '  dearest finding here.',
+              '- Wiring. Follow each new thing from where a user, a job or a caller starts to where it ends. Is every link in',
+              '  some task?',
+              '- What it will also trip. Grep the tests, guard scripts, golden files, counts and documents for what each task',
+              '  changes. One that no task names will fail the check after everything is built.',
+              '- Order and files. Does each task\'s "consumes" exist by then? Is every file two tasks touch in the overlap list?',
+              '- Risk. A task marked routine is written by a smaller model: is it really mechanical?',
+              '- Code bodies in the plan are a finding: replace them by the behaviour they stood for.',
+              'Do NOT run the test suite, build a task in a scratch copy or write its code to see whether it works: the engineer',
+              'does that next. The smallest probe that settles one fact is fine.',
+              'Calibration: flag what would make an engineer build the wrong thing, miss something, or get stuck.',
+            ].join('\n')
+            : [
+              'PART 1 — REVIEW. WHAT TO CHECK (the superpowers plan reviewer, sharpened by what plan reviews caught):',
+              '- Completeness: TODOs, placeholders, incomplete tasks, missing steps, "similar to Task N".',
+              '- Spec alignment: every spec requirement maps to a task; no major scope creep; every "Global',
+              '  Constraint" copied verbatim from the spec.',
+              '- Buildability against the REAL tree, BY READING AND COMPILING — this is where plan reviews earn their keep:',
+              '    * every `Modify: path:lines` range: open the file and check the range holds the code the task edits;',
+              '    * every fenced code block: parse/compile it where the language allows (`python -m py_compile`,',
+              '      `node --check`, `tofu validate` … on a copy in a temp file); a block shown in context may need a wrapper — say which;',
+              '    * every test the plan gives: do the fixtures, helpers and imports it uses exist (grep them)? would its',
+              '      Step 2 really fail red for the stated reason, and its Step 4 really go green?',
+              '    * every Consumes/Produces signature: does the name defined in one task match its use in another?',
+              '    * the file-overlap table: does it match every task\'s Files list? are the chains short?',
+              '  DO NOT run the test suite, a task\'s tests, or the check command, and do NOT create a worktree or',
+              '  splice a task in. Every task is implemented a phase later by a fresh agent that runs its tests red',
+              '  and green for real, and a reviewer then re-runs the check on the whole; a test run here is paid',
+              '  twice. (Measured: a plan review that spliced tasks into a worktree took 22 minutes and 77 tool calls;',
+              '  its findings were ones the implementers would have hit in their own red-green cycle.)',
+              '- Task decomposition: clear boundaries; steps actionable; a test cycle per task.',
+              '- Sequencing: tasks in an order where each one\'s Consumes already exists.',
+              'Calibration: flag only what would cause an implementer to build the wrong thing or get stuck.',
+            ].join('\n')),
         '',
         DOCTRINE_REVIEW_CALIBRATION,
         'REVIEW RULES:',
@@ -198,7 +238,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
             '  decision, marked "(recommended option; owner not asked)". Do not raise a question the document already lists.'),
         '',
         'PART 2 — FOLD IN. ' + DOCTRINE_RECEIVING,
-        'FOLD-IN RULES:',
+        'FOLD-IN RULES (the read-only rule was for Part 1; from here on this one document is yours to edit):',
         '- Take your findings one at a time. VERIFY each against the document and the tree again before you act:',
         '  a finding that does not survive its own verification is `withdrawn` with the evidence in `changed`,',
         '  and the text is left as it was. Fold in the rest and say in `changed` what changed.',
@@ -212,12 +252,16 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
         '  sections no finding touches.',
         '- Append a "## Fold-in record (review round ' + r + ')" section: a table of every finding id, severity,',
         '  disposition (folded / withdrawn) and what changed or why not.',
-        '- ' + COMMIT_RULES + ' Report the commit in commit_sha.',
+        '- ' + DOC_SAVE_RULES + (TRACK_DOCS ? ' Report the commit in commit_sha.' : ''),
         '',
-        'PART 3 — PROVE IT. Run `git show --stat <commit_sha> -- ' + docPath + '` and paste its output in',
-        '`document_diff_stat`; it must list the document. The engine checks this: a review with findings and no',
-        'new commit touching the document gets an editor sent after it, and if that fails too the run stops',
-        'before anything is built.',
+        (TRACK_DOCS
+          ? 'PART 3 — PROVE IT. Run `git show --stat <commit_sha> -- ' + docPath + '` and paste its output in\n' +
+            '`document_diff_stat`; it must list the document. The engine checks this: a review with findings and no\n' +
+            'new commit touching the document gets an editor sent after it, and if that fails too the run stops\n' +
+            'before anything is built.'
+          : 'PART 3 — PROVE IT. The document\'s sha256 was ' + (priorSha || 'not recorded') + ' when you got it. Report the new one in\n' +
+            '`commit_sha` and leave `document_diff_stat` empty. The engine compares them: a review with findings and an\n' +
+            'unchanged file gets an editor sent after it, and if that fails too the run stops before anything is built.'),
         (r > 1 ? '\nThis is review round ' + r + '; the fold-in of round ' + (r - 1) + ' is already in the file.' : ''),
       ].join('\n'),
       { label: kind + '-review:r' + r, phase: docPhase(kind), model: DOC_JUDGE, effort: EFFORT, schema: DOC_REVIEW_SCHEMA }
@@ -228,7 +272,7 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
     const withdrawn = findings.filter((f) => f.disposition !== 'folded')
     let commitSha = review.commit_sha || ''
     let edit = null
-    const unproven = docEditUnproven(findings.length, commitSha, review.document_diff_stat, docPath, priorSha)
+    const unproven = docEditUnproven(findings.length, commitSha, review.document_diff_stat, docPath, priorSha, TRACK_DOCS)
     if (unproven) {
       log('WARNING: the ' + kind + ' reviewer of round ' + r + ' ' + unproven + ' — sending an editor to write its ' + findings.length + ' finding(s) into ' + docPath)
       edit = await callAgent(
@@ -246,13 +290,15 @@ async function reviewAndFold(kind, docPath, extra, writerSha) {
           '  them), test names. Change nothing no finding names.',
           '- Make sure a "## Fold-in record (review round ' + r + ')" section lists every finding id, severity,',
           '  disposition (folded / withdrawn) and what changed or why it was withdrawn.',
-          '- ' + COMMIT_RULES,
-          '- Then run `git show --stat <your commit> -- ' + docPath + '` and paste its output in `document_diff_stat`;',
-          '  it must list the document.',
+          '- ' + DOC_SAVE_RULES,
+          (TRACK_DOCS
+            ? '- Then run `git show --stat <your commit> -- ' + docPath + '` and paste its output in `document_diff_stat`;\n' +
+              '  it must list the document.'
+            : '- Leave `document_diff_stat` empty.'),
         ].join('\n'),
         { label: kind + '-edit:r' + r, phase: docPhase(kind), model: DOC_JUDGE, effort: EFFORT, schema: EDIT_SCHEMA }
       )
-      const still = edit ? docEditUnproven(findings.length, edit.commit_sha, edit.document_diff_stat, docPath, priorSha) : 'returned nothing after its fallback'
+      const still = edit ? docEditUnproven(findings.length, edit.commit_sha, edit.document_diff_stat, docPath, priorSha, TRACK_DOCS) : 'returned nothing after its fallback'
       if (still) {
         out.push({ round: r, review, fold: null, edit, lost: 'editor', why: 'the reviewer ' + unproven + ', and the editor sent after it ' + still })
         break
@@ -339,7 +385,7 @@ if (FROM === 'idea') {
   phase('Spec')
   const spec = await callAgent(
     [
-      'You are the SPEC WRITER. Turn the idea below into a design spec, write it to a file, and commit it.',
+      'You are the SPEC WRITER. Turn the idea below into a design spec and write it to a file.',
       'You write no implementation code.',
       '',
       'THE IDEA:',
@@ -361,6 +407,10 @@ if (FROM === 'idea') {
       '  current code (cite files and lines you actually read), the decisions, the required behaviour with',
       '  numbered sections, the claims a test can make, the effect on existing data, risks, out of scope, and',
       '  the "Decisions taken without the owner" table.',
+      '- NUMBER THE REQUIREMENTS: every behaviour, limit, message, document and constraint the build must deliver gets',
+      '  its own id (R1, R2, …) where it is stated, one per thing that could be forgotten on its own. The plan and the',
+      '  reviews trace each id to a task, to code and to a test; what has no id is what gets lost. (Measured:',
+      '  requirements no slice had built kept coming back as blocking findings on builds that had a spec.)',
       '- Any constraint from the repo (principles in CLAUDE.md, module budgets, one-writer rules, channel',
       '  rules) that this work touches is restated in the spec, verbatim, as a hard constraint.',
       '- QUESTIONS FOR THE OWNER: the doctrine above says decide and record. One exception. When a choice',
@@ -371,7 +421,7 @@ if (FROM === 'idea') {
       '  complete either way. The run will pause and ask the owner. Everything below that bar, decide.',
       '  A question the owner has already answered above is settled: never raise it again.',
       OWNER_NOT_ASKED_NOTE,
-      '- ' + COMMIT_RULES,
+      '- ' + DOC_SAVE_RULES,
     ].join('\n'),
     { label: 'spec', phase: 'Spec', model: DOC_WRITER, effort: EFFORT, schema: SPEC_SCHEMA }
   )
@@ -400,9 +450,10 @@ if (FROM === 'idea' || FROM === 'spec') {
   const specRef = SPEC_PATH ? 'THE SPEC: ' + SPEC_PATH + ' — read it whole; the plan argues from it.' : 'THE SPEC (inline):\n' + TASK
   planDoc = await callAgent(
     [
-      'You are the PLAN WRITER. Write the implementation plan for the spec below, to a file, and commit it.',
-      'You write no implementation code — but every code block the plan gives must be real, complete code,',
-      'measured against the CURRENT tree.',
+      'You are the PLAN WRITER. Write the implementation plan for the spec below and save it to a file.',
+      (PLAN_STYLE === 'contract'
+        ? 'You write no implementation code, in the repo or in the plan.'
+        : 'You write no implementation code — but every code block the plan gives must be real, complete code,\nmeasured against the CURRENT tree.'),
       '',
       specRef,
       (answersFor('idea').length || answersFor('spec').length
@@ -416,21 +467,28 @@ if (FROM === 'idea' || FROM === 'spec') {
       (recon.conventions ? 'Conventions (binding): ' + recon.conventions : ''),
       (DOCS_LAYOUT ? 'Documents convention: ' + DOCS_LAYOUT : ''),
       '',
-      DOCTRINE_WRITING_PLANS,
+      (PLAN_STYLE === 'contract' ? DOCTRINE_CONTRACT : DOCTRINE_WRITING_PLANS),
+      '',
       'HOW THIS PLAN WILL BE EXECUTED, which shapes it:',
       '- One task = one slice = one fresh implementer agent that reads ONLY its task section, the Global',
-      '  Constraints and a short shared context. So a task must be complete in itself: files with measured',
-      '  line ranges, exact Consumes/Produces, the failing test as real code, the implementation as real code,',
-      '  the exact commands, the commit message.',
+      (PLAN_STYLE === 'contract'
+        ? '  Constraints, the spec sections its requirements name, and the `task_summary` and `shared_context` you return.\n' +
+          '  At most ' + MAX_SLICES + ' tasks.\n' +
+          '- A task you mark routine is written by a smaller, faster model than a hard one.'
+        : '  Constraints and a short shared context. So a task must be complete in itself: files with measured\n' +
+          '  line ranges, exact Consumes/Produces, the failing test as real code, the implementation as real code,\n' +
+          '  the exact commands, the commit message. At most ' + MAX_SLICES + ' tasks. The plan also carries a\n' +
+          '  "## Requirements" table: id, requirement, where in the spec, task.'),
       '- Tasks that touch a common file run one after another. Keep such chains at four or fewer; merge',
       '  where a chain would be longer. Prefer tasks that are file-disjoint.',
-      '- A different model then reads the whole diff, re-runs the repo\'s check and attacks the work against',
-      '  this plan, task by task. Write the plan so that judge has something exact to hold the work to.',
+      '- Two reviewers who did not write the code then attack the whole diff: one traces every requirement in the',
+      '  ledger to code, a caller and a test; the other hunts defects and re-runs the repo\'s check.',
       '',
       'OUTPUT:',
       '- Write to `' + PLANS_DIR + '/' + TODAY + '-<slug>.md`' + (SPEC_PATH ? ' (same slug as the spec).' : '.'),
-      '- ' + COMMIT_RULES,
-      '- Report every task with its files and its line range in the file AFTER your final edit (grep -n).',
+      '- ' + DOC_SAVE_RULES,
+      '- Report the ledger and every task exactly as the file has them, with each task\'s line range AFTER your final',
+      '  edit (grep -n).',
       '- Report in `decisions` every call the plan makes that the spec left open or that narrows it — a',
       '  declared narrowing, a migration number, an ordering, a file boundary — and write the same list into',
       '  the plan under a "## Decisions taken by the plan" heading. A narrowing hidden in a task body is the',
@@ -450,7 +508,16 @@ if (FROM === 'idea' || FROM === 'spec') {
   documents.plan = planDoc
   documents.decisions.push(...(planDoc.decisions || []).map((d) => ({ stage: 'plan', ...d })))
   log('plan: ' + planDoc.path + ' (' + planDoc.tasks.length + ' task(s), ' + (planDoc.decisions || []).length + ' decision(s))')
-  documents.plan_reviews = await reviewAndFold('plan', PLAN_PATH, (SPEC_PATH ? 'THE SPEC IT IMPLEMENTS: ' + SPEC_PATH : 'THE REQUIREMENTS:\n' + TASK), planDoc.commit_sha)
+  // What the engine can check by itself goes to the reviewer as a fact, not a hope.
+  const gaps = requirementGaps(planDoc.requirements, planDoc.tasks)
+  if (gaps.unexplained.length) log('plan: ' + gaps.unexplained.length + ' requirement(s) no task covers, handed to the reviewer: ' + gaps.unexplained.map((r) => r.id).join(', '))
+  documents.plan_reviews = await reviewAndFold('plan', PLAN_PATH, [
+    (SPEC_PATH ? 'THE SPEC IT IMPLEMENTS: ' + SPEC_PATH + ' — read it whole too.' : 'THE REQUIREMENTS:\n' + TASK),
+    (gaps.unexplained.length ? 'CHECKED BY THE ENGINE: no task covers these requirements, and the plan gives no reason. Each is a finding; give it to a task:\n' +
+      gaps.unexplained.map((r) => '- ' + r.id + ' (' + r.where + '): ' + r.text).join('\n') : ''),
+    (gaps.explained.length ? 'LEFT OUTSIDE THE BUILD by the plan; judge each reason:\n' +
+      gaps.explained.map((r) => '- ' + r.id + ' (' + r.where + '): ' + r.text + ' — because: ' + r.not_built_because).join('\n') : ''),
+  ].filter(Boolean).join('\n\n'), planDoc.commit_sha)
   const planLost = docLaneLost('plan', documents.plan_reviews)
   if (planLost) return planLost
   const planQuestions = namespaced('plan', [
@@ -469,17 +536,26 @@ if (FROM === 'idea' || FROM === 'spec') {
 // that re-wrote 45 decisions already present in the documents' own tables — the spec
 // writer's, the plan writer's, each fold-in record and the owner's answers). Every
 // decision is still in `documents.decisions`, in order, and in the documents themselves.
-// Line ranges move under a fold-in and an answers commit, and the slicer hands them to
-// implementers as pointers — so the plan is measured once, AFTER the last agent that
-// wrote into it (a 25-second Sonnet call). The plan writer's decisions stay on the record.
+// A fold-in or an answer can move the line ranges, add a requirement or reshape a task, and
+// the slices are made from this index, so the plan is read once more AFTER the last agent
+// that wrote into it (a 15-second Sonnet call). What the writer alone reported (its
+// decisions, the brief, the shared context) stays as it was.
 if (planReindexed && planDoc) {
   const remeasured = await callAgent(
     [
-      'Read ' + PLAN_PATH + ' as it stands NOW and report every "### Task N" section in order with its files',
-      'and its line range (grep -n "^### Task" and "^## Global Constraints"; the range ends where the next',
-      'section starts). Report the commit_sha as `git rev-parse HEAD`. Do not edit anything.',
+      'Read ' + PLAN_PATH + ' as it stands NOW and report it as an index. Copy; judge nothing and edit nothing.',
+      '- `requirements`: every row of its "## Requirements" table, in order, with `not_built_because` where the row says',
+      '  no task builds it.',
+      '- `tasks`: every "### Task N" section in order: its files, the requirement ids it delivers, its risk, what "done"',
+      '  is, and its line range (`grep -n "^### Task"`; a section ends where the next heading of its level or higher starts).',
+      '- `global_constraints_lines`: the range of "## Global Constraints".',
+      '- `commit_sha`: ' + (TRACK_DOCS ? '`git rev-parse HEAD`' : 'the first field of `sha256sum ' + PLAN_PATH + '`') + '. Leave `task_summary`, `shared_context`, `open_questions` and `decisions` out.',
     ].join('\n'),
-    { label: 'plan-index', phase: 'Plan review', model: CODER, effort: 'low', schema: PLANDOC_SCHEMA }
+    { label: 'plan-index', phase: 'Plan review', model: LIGHT, effort: 'low', schema: PLANDOC_SCHEMA }
   )
-  if (remeasured) { planDoc = { ...remeasured, decisions: planDoc.decisions || [], open_questions: planDoc.open_questions || [] }; documents.plan = planDoc }
+  if (remeasured) {
+    planDoc = { ...remeasured, path: PLAN_PATH, decisions: planDoc.decisions || [], open_questions: planDoc.open_questions || [],
+      task_summary: planDoc.task_summary, shared_context: planDoc.shared_context }
+    documents.plan = planDoc
+  }
 }

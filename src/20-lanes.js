@@ -27,9 +27,15 @@ function elapsed(t0) { const n = clock(); return (n == null || t0 == null) ? nul
 // reviewer lost to a 529 storm stops the run at stage:'spec-review' with nothing built.
 const NEXT_TIER = { sonnet: 'opus', opus: 'fable', fable: 'opus' }
 function fallbackFor(model) {
-  if (model === CODER) return CODER_FALLBACK
+  if (model === LIGHT) return CODER_FALLBACK
   if (model === JUDGE) return JUDGE_FALLBACK
   return NEXT_TIER[model] || null
+}
+
+// Every agent call carries the worker type, the probe included, so the first call of the
+// run is also the one that finds out whether the type is installed.
+function typed(opts) {
+  return AGENT_TYPE ? { ...opts, agentType: AGENT_TYPE } : opts
 }
 
 // Never throws. agent() returns null on a terminal API error or a skip, but it THROWS
@@ -49,7 +55,7 @@ async function callAgent(prompt, opts) {
 }
 
 async function callAgentInner(prompt, opts) {
-  const o = opts || {}
+  const o = typed(opts || {})
   const label = o.label || 'agent'
   let first = null
   let firstError = null

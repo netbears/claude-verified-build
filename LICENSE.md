@@ -32,4 +32,10 @@ receiving-code-review, and the spec, plan and code reviewer templates — which 
     MIT License
     Copyright (c) 2025 Jesse Vincent
 
-and are redistributed here under the same terms, with the notice above.
+`DOCTRINE_CONTRACT` also adapts rules from the planner and plan checker of
+[get-shit-done](https://github.com/gsd-build/get-shit-done), which is:
+
+    MIT License
+    Copyright (c) 2025 Lex Christopherson
+
+Both are redistributed here under the same terms, with the permission notice above.

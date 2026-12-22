@@ -24,7 +24,7 @@ if (PROBE_MODELS) {
   phase('Probe')
   const probeModels = PRIMARY_MODELS
   const probes = await parallel(probeModels.map((m) => () =>
-    agent(PROBE_PROMPT, { label: 'probe:' + m, phase: 'Probe', model: m, effort: 'low', schema: PROBE_SCHEMA })
+    agent(PROBE_PROMPT, typed({ label: 'probe:' + m, phase: 'Probe', model: m, effort: 'low', schema: PROBE_SCHEMA }))
       .catch((e) => ({ error: String(e.message || e).slice(0, 160) }))))
   const dead = probeModels.filter((m, i) => !probeAnswered(probes[i]))
   if (dead.length) {
@@ -35,7 +35,9 @@ if (PROBE_MODELS) {
       stage: 'probe',
       error: 'model(s) not usable from this session: ' + dead.join(', ') + '. On an API-key account, check that the model ' +
         'is enabled for the organisation (console.anthropic.com → Settings → Limits/Models) and that ANTHROPIC_API_KEY is the right ' +
-        'key; on a subscription, that the plan includes it. Nothing was spent beyond these probes. Pass probeModels:false to skip.',
+        'key; on a subscription, that the plan includes it. Nothing was spent beyond these probes. Pass probeModels:false to skip.' +
+        (AGENT_TYPE ? ' If the message names the agent type instead, `' + AGENT_TYPE + '` is not installed in this session (install.sh puts it in the ' +
+          'profile\'s agents/ folder; a session started before that does not know it): restart the session, or relaunch with agentType:\'\'.' : ''),
       probes: Object.fromEntries(probeModels.map((m, i) => [m, probes[i]])),
     }
   }
@@ -125,6 +127,12 @@ const recon = await callAgent(
     '5. DATE AND DOCUMENTS. Run `date -I` and report it as `today`. Look for where this repo keeps',
     '   design specs and implementation plans (docs/specs, docs/plans, docs/superpowers/…, a docs/',
     '   README) and how the most recent ones are named; report that in `docs_layout`, or empty.',
+    '   Then decide `docs_untracked`: this run writes a spec and a plan, and committing them can do harm.',
+    '   It is true when the repo\'s instructions keep internal documents elsewhere, when a test, hook or CI',
+    '   job refuses tracked plans, internal paths or names (grep the tests and the CI config for plans, specs,',
+    '   hygiene, tracked), or when the repo is public and holds no such documents. Give the evidence in',
+    '   `docs_untracked_why`. (Measured: in 4 of 79 runs the engine\'s own committed plan broke the repo\'s',
+    '   check or put internal paths into a public repo.)',
     (FROM === 'idea'
       ? [
         '',
@@ -145,7 +153,7 @@ const recon = await callAgent(
       ].join('\n')
       : ''),
   ].join('\n'),
-  { label: 'recon', phase: 'Recon', model: CODER, effort: EFFORT, schema: RECON_SCHEMA }
+  { label: 'recon', phase: 'Recon', model: LIGHT, effort: EFFORT, schema: RECON_SCHEMA }
 )
 
 if (!recon) {

@@ -39,15 +39,19 @@ if (laneErrors.length) {
 // of the report is still here either way — the work exists on the branch.
 const notOk = []
 if (reviewMissing) notOk.push('the adversarial review returned nothing after its fallback: the work is unreviewed')
+if (halfReviewed) notOk.push('half of the first review is missing (' + halfReviewed + ') and no full re-review followed it')
 if (neverRan.length) notOk.push(neverRan.length + ' slice(s) never ran: ' + neverRan.join(', '))
 if (notImplemented.length) notOk.push(notImplemented.length + ' slice(s) not implemented (no implementer result): ' + notImplemented.join(', '))
-if (plan.uncovered && plan.uncovered.length) notOk.push('the slicer left scope uncovered: ' + plan.uncovered.join(' | '))
+if (plan.uncovered && plan.uncovered.length) notOk.push('scope left uncovered: ' + plan.uncovered.join(' | '))
 if (violations.length) notOk.push(violations.length + ' undeclared file(s) touched inside another group\'s footprint: ' + violations.map((v) => v.slice + ' -> ' + v.file).join(', '))
 if (uncommittedAtReview) notOk.push('uncommitted changes in the tree at review time (not in the reviewed diff): ' + uncommittedAtReview.slice(0, 300))
 if (review && review.diff_reviewed !== true) notOk.push('the final review did not read the diff (diff_reviewed:false)')
 if (review && HAS_CHECKS && review.executed !== true) notOk.push('the final review did not run the check command (executed:false): nothing independent executed the suite')
 if (review && openFindings.length) notOk.push('the final review is not clean: ' + openFindings.length + ' finding(s) open')
 if (notOk.length) log('NOT OK — ' + notOk.join('; '))
+const metrics = runMetrics(plan.slices, firstReview, review, rounds)
+log('metrics: ' + metrics.first_review_blocking + ' blocking finding(s) at the first review over ' + metrics.slices + ' slice(s) (' + metrics.first_review_blocking_per_slice +
+  ' each)' + (metrics.after_patch_blocking === null ? '' : '; after patching ' + metrics.after_patch_blocking + ', of which ' + metrics.after_patch_new + ' new'))
 
 return {
   ok: notOk.length === 0,
@@ -71,7 +75,8 @@ return {
   // spent this turn across the main loop and every workflow. Compare the two.
   cost: { estimate: estimate, output_tokens_actually_spent_this_turn: budget.spent() },
   patch_policy: { max_rounds: MAX_ROUNDS, auto_patch_at_or_above: PATCH_SEVERITY },
-  // The front half: where the run started, the documents it wrote and committed, every
+  // The front half: where the run started, the documents it wrote (`tracked` says whether
+  // they are committed), every
   // adversarial review and fold-in of them, and — first thing to report — every decision a
   // writer took because there was no owner to ask.
   documents: { ...documentsReport(), doc_rounds: DOC_ROUNDS, pause_for_owner: PAUSE_FOR_OWNER },
@@ -80,8 +85,9 @@ return {
     // the first four of these, and a result that named the default would misreport which
     // model reviewed the spec.
     spec: DOC_WRITER, plan: DOC_WRITER, doc_review: DOC_JUDGE, owner_answers: DOC_JUDGE,
-    implement: CODER, review: JUDGE, slice: SLICES_IN ? 'orchestrator' : JUDGE, recon: CODER, probed: PRIMARY_MODELS,
-    effort: EFFORT, max_concurrent: WAVE,
+    implement: CODER, implement_by_slice: Object.fromEntries(plan.slices.map((x) => [x.id, coderFor(x)])), patch: PATCHER,
+    review: CODE_JUDGE, review_lenses: REVIEW_LENSES, slice: SLICES_IN ? 'orchestrator' : PLAN_SLICES ? 'plan' : JUDGE, recon: LIGHT, probed: PRIMARY_MODELS,
+    plan_style: PLAN_STYLE, agent_type: AGENT_TYPE || null, effort: EFFORT, max_concurrent: WAVE,
     // Lanes whose primary model returned nothing and were re-run once on the other
     // tier. A verdict from a fallback lane is still a verdict, but say which model gave it.
     fallbacks: { enabled: FALLBACK, coder: CODER_FALLBACK, judge: JUDGE_FALLBACK, used: fallbacksUsed },
@@ -101,7 +107,11 @@ return {
   lane_errors: laneErrors,
   // Where the minutes went: wall clock for the run, agent-seconds per phase, and every lane.
   timing: timingByPhase(laneTimings, elapsed(RUN_T0)),
+  // What to compare the next run with; the baselines are in SKILL.md, "Tuned from 117 runs".
+  metrics: metrics,
   patch_rounds: rounds,
+  // The first review whole, its requirement trace (`coverage`) included.
+  first_review: firstReview,
   final_review: review,
   open_findings: openFindings,
   // The complete to-do for the orchestrator, every severity included (minors too):

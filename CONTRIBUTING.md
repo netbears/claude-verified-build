@@ -1,7 +1,8 @@
 # Contributing
 
-The pair is small on purpose: two skill files (`verified-build`, `verified-build-small`)
-and the one engine both drive. Most changes are a prompt edit, a knob, or a row in the
+The set is small on purpose: two skill files (`verified-build`, `verified-build-small`), the
+one engine both drive, and the agent type its lanes run as
+(`agents/verified-build-worker.md`). Most changes are a prompt edit, a knob, or a row in the
 token profile. This is how to make one without breaking the copies that run it.
 
 The engine file is **built**. Its source is the parts under `src/`, one per concern —
@@ -19,9 +20,8 @@ part, never the built file — `check.sh` fails when the two disagree.
 
 1. **Edit in a clone of this repo**, never in a profile's copy. Profiles are installs.
    Edit under `src/` and run `node build.js`; commit the rebuilt engine with the part.
-2. **Keep the two files in step.** Check both skills' argument tables against the
-   engine: a knob that exists in the engine but not in a skill's argument table is a
-   knob nobody uses; a result field a skill tells the orchestrator to read must exist
+2. **Keep the skills and the engine in step.** A knob that exists in the engine but not in
+   a skill's argument table is a knob nobody uses (`test/docs.test.js` fails on one); a result field a skill tells the orchestrator to read must exist
    in the engine's return value. An arg that only one mode reads (`slices`,
    `sharedContext`, `taskSummary` for `from:'slices'`; `docWriter`, `spec`, `pauseForOwner`
    and the rest for the document modes) is documented in the skill that uses it, not
@@ -53,8 +53,15 @@ part, never the built file — `check.sh` fails when the two disagree.
   unchanged. So a prompt that runs *before* a pause must never contain the thing the pause
   collects (an owner's answer, an approval), or the resume re-runs it at full cost. Put
   such inputs only in prompts that run after the pause.
-- **One agent per slice, one verifier per slice.** Never merge slices into one context and
-  never widen what a single verifier reads. Serialise through declared file overlap.
+- **One agent per slice.** Never merge slices into one context. Serialise through declared
+  file overlap. Patches are the exception: findings that share a file go to one patcher, up
+  to `MAX_FINDINGS_PER_PATCHER`, because separate ones kept breaking each other's fixes.
+- **What code can check, code checks.** The engine compares the requirement ledger with the
+  tasks itself, and a requirement marked missing becomes a finding even when the reviewer
+  wrote none. Do not hand such a check back to a model.
+- **The worker agent is part of the engine.** A lane that needs a tool must find it in
+  `agents/verified-build-worker.md`; a tool added there is paid for by every lane on every
+  turn, so add one only when a lane cannot work without it.
 - **No lane throws.** `callAgent` turns every failure into `null` plus a `lane_errors`
   entry; every caller handles `null`. A raw `agent()` call belongs only in the probe,
   where a fallback would hide exactly what is being checked.
@@ -63,9 +70,9 @@ part, never the built file — `check.sh` fails when the two disagree.
 - **Findings need evidence.** Every reviewer schema requires a concrete failure scenario or
   a command-and-output; keep it that way. A finding without evidence is noise the patch
   round pays for.
-- **The doctrine blocks are quotations.** They come from the superpowers skills under MIT.
-  Adapt them only where a stage has no human to ask; do not rewrite them into something
-  else and keep the attribution in `LICENSE.md`.
+- **The doctrine blocks are quotations.** They come from the superpowers skills and, for
+  `DOCTRINE_CONTRACT`, from get-shit-done, both MIT. Adapt them only where a stage has no
+  human to ask or a measurement says otherwise, and keep the attribution in `LICENSE.md`.
 - **2-space indent** in the engine. Imports from other machines have arrived re-indented;
   fix that before merging, never copy over.
 - **Prompts are cache keys.** A resume replays an `agent()` call only while its prompt and
@@ -75,19 +82,21 @@ part, never the built file — `check.sh` fails when the two disagree.
 
 ## Changing the numbers
 
-- **Defaults** (`maxRounds`, `patchSeverity`, `wave`, `maxSlices`) were set from measured
-  runs. Change them with a measurement, and write the measurement into `SKILL.md`'s
-  "Tuned from six runs" section so the next person knows why.
+- **Defaults** (models, `planStyle`, `reviewLenses`, `maxRounds`, `patchSeverity`, `wave`,
+  `maxSlices`) were set from measured runs. Change them with a measurement, and write the
+  measurement into the main `SKILL.md`'s "Tuned from 117 runs" section so the next person
+  knows why. The `metrics` block of every result is made for that comparison.
 - **The token profile** (`PROFILE` in the engine) feeds the cost gate. Rows marked
   `measured:false` are assumptions; replace them with figures reconstructed from real
   transcripts (`agent-*.jsonl` under the workflow's transcript directory carry per-turn
-  `usage`) and flip the flag.
-- **Prices** (`PRICES`) are Anthropic first-party list prices with a cache date in the
+  `usage`; one API response can span several lines, so count each message id once) and
+  flip the flag.
+- **Prices** (`DEFAULT_PRICES`) are Anthropic first-party list prices with a cache date in the
   comment. Update the date when you update the numbers.
 
 ## What not to do
 
-- Do not add a plugin, package or network dependency. An install is two file copies.
+- Do not add a plugin, package or network dependency. An install is four file copies.
 - Do not make the engine repo-specific. Recon exists so that nothing else has to know what
   the repo is.
 - Do not answer an owner question or approve a cost gate inside the engine or the skill's

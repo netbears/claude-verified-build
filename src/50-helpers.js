@@ -1,8 +1,9 @@
 // ---------------------------------------------------------------------------
 // Pure helpers. No agent calls, no run state: paths and their overlap, slice
 // grouping, prices, answers, finding ids, the review verdict, the orchestrator's
-// list, and the fold-in proof. test/helpers.test.js pulls these out by name, so
-// keep each one a top-level `function name(...) {}`.
+// list, the requirement ledger, the merge of the two first reviews, and the fold-in
+// proof. test/helpers.test.js pulls these out by name, so keep each one a top-level
+// `function name(...) {}`.
 // ---------------------------------------------------------------------------
 // Repo-relative paths for the same file arrive spelled differently ("./src/a.py",
 // "src/a.py", "src\\a.py", "src/./a.py", "/src/a.py", "src/../src/a.py"). Conflict
@@ -141,8 +142,48 @@ function sliceArgErrors(raw, max) {
     if (!Array.isArray(s.files) || s.files.some((f) => typeof f !== 'string' || !f.trim())) {
       out.push(at + (id ? ' (' + id + ')' : '') + ' needs files: an array of repo-relative path strings (empty is allowed and means an unknown footprint)')
     }
+    if (s.risk != null && s.risk !== 'hard' && s.risk !== 'routine') {
+      out.push(at + (id ? ' (' + id + ')' : '') + ' has risk ' + JSON.stringify(s.risk) + ': only "hard" or "routine" (leave it out and the slice counts as hard)')
+    }
   })
   return out
+}
+
+// The ledger against the tasks: which requirements no task covers. `unexplained` ones make
+// the run not ok; `explained` ones carry the plan's reason and go to the orchestrator as
+// notes. Ids are compared without case or surrounding space, because "r4 " and "R4" are
+// the same requirement to everyone except a string comparison.
+function requirementGaps(requirements, tasks) {
+  const key = (x) => String(x == null ? '' : x).trim().toLowerCase()
+  const covered = new Set((tasks || []).flatMap((t) => (t && t.covers) || []).map(key))
+  const open = (requirements || []).filter((r) => r && key(r.id) && !covered.has(key(r.id)))
+  const why = (r) => String(r.not_built_because || '').trim()
+  return { explained: open.filter((r) => why(r)), unexplained: open.filter((r) => !why(r)) }
+}
+
+// One task is one slice, so the engine makes the slices itself: the slicer lane was an
+// agent paid to copy the plan's own task list. The prompt is a pointer, never a paste.
+function slicesFromPlan(doc, planPath, specPath) {
+  const constraints = doc.global_constraints_lines ? ' (lines ' + doc.global_constraints_lines + ')' : ''
+  return (doc.tasks || []).map((t) => ({
+    id: 't' + t.n,
+    title: String(t.title || '').trim(),
+    prompt: 'Build Task ' + t.n + ' of the plan `' + planPath + '`. Read, whole: its section "### Task ' + t.n + '"' +
+      (t.lines ? ' (lines ' + t.lines + '; go by the heading if they have moved)' : '') + ' and "## Global Constraints"' + constraints + '.' +
+      ((t.covers || []).length
+        ? ' It delivers ' + t.covers.join(', ') + ': find those rows in the plan\'s "## Requirements" table' +
+          (specPath ? ' and read the sections of the spec `' + specPath + '` they name.' : '.')
+        : ''),
+    files: (t.files || []).map(String),
+    done_when: String(t.done_when || '').trim() || 'every Behaviour line of the task has a passing test and the check passes',
+    risk: t.risk === 'routine' ? 'routine' : 'hard',
+    covers: (t.covers || []).map(String),
+  }))
+}
+
+// The longest run of slices that share files, i.e. what a plan costs in wall clock.
+function longestChain(groups) {
+  return (groups || []).reduce((n, g) => Math.max(n, g.slices.length), 0)
 }
 
 // After the implement phase: every file an implementer reports touching that is outside
@@ -176,6 +217,78 @@ function footprintViolations(built, groups) {
 function patchFootprint(f) {
   if (Array.isArray(f.files) && f.files.length) return f.files.map(String)
   return f.file ? [String(f.file)] : []
+}
+
+// The two first reviews as one. Findings are kept from both, the requirement trace's under
+// ids of their own ("Q-F1"), and a requirement it marked partial or missing without
+// writing the finding becomes one, so a gap cannot be reported and then not acted on. The
+// diff counts as read only if both read it; the check is the defect hunt's to run. Exact
+// duplicates are not hunted down: findings on one file reach one patcher together.
+function mergeReviews(trace, hunt) {
+  if (!trace || !hunt) return trace ? withCoverageFindings(trace, 'Q-') : hunt || null
+  const t = withCoverageFindings(trace, 'Q-')
+  return {
+    ...hunt,
+    clean: hunt.clean === true && t.clean === true,
+    diff_reviewed: hunt.diff_reviewed === true && t.diff_reviewed === true,
+    // Kept verbatim: the leading space of a `git status --porcelain` line means something.
+    dirty_paths: [hunt.dirty_paths, t.dirty_paths].map((d) => String(d || '')).find((d) => d.trim()) || '',
+    findings: [...(hunt.findings || []), ...t.findings],
+    coverage: t.coverage || [],
+    summary: 'Defects: ' + String(hunt.summary || '') + '\nRequirements: ' + String(t.summary || ''),
+  }
+}
+
+function withCoverageFindings(rev, prefix) {
+  const findings = (rev.findings || []).map((f) => ({ ...f, id: prefix + String(f.id).replace(/^\w+:/, '') }))
+  const named = new Set(findings.map((f) => String(f.requirement || '').trim().toLowerCase()).filter(Boolean))
+  for (const c of rev.coverage || []) {
+    if (!c || (c.status !== 'partial' && c.status !== 'missing')) continue
+    if (named.has(String(c.id).trim().toLowerCase())) continue
+    findings.push({ id: prefix + 'req-' + c.id, severity: 'major', requirement: c.id,
+      claim: 'Requirement ' + c.id + ' is ' + c.status + ': ' + c.requirement, failure_scenario: String(c.evidence || '') })
+  }
+  return { ...rev, findings, clean: rev.clean === true && findings.length === 0 }
+}
+
+// The patcher's answer for one finding. Agents drop the round prefix ("F1" for "r0:F1"), and
+// an answer lost to that would send a fixed finding back to the orchestrator as failed. The
+// short form counts only while it points at one finding of the group.
+function patchResultFor(results, id, groupIds) {
+  const list = results || []
+  const short = (x) => String(x == null ? '' : x).trim().replace(/^r\d+:/, '')
+  const exact = list.find((r) => String(r.finding_id).trim() === id)
+  if (exact) return exact
+  if ((groupIds || []).filter((g) => short(g) === short(id)).length > 1) return null
+  return list.find((r) => String(r.finding_id).trim() === short(id)) || null
+}
+
+// A patch group's findings in portions one agent can hold, worst first.
+function chunk(list, size) {
+  const out = []
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size))
+  return out
+}
+
+// The figures the next tuning argument needs, from the run's own record: how many
+// blocking (critical or major) findings the first review raised per slice, and what a
+// patch round left behind. `after_patch_new` is what the re-review raised that no earlier
+// finding covers: caused by a patch, or missed the first time.
+function runMetrics(slices, firstReview, finalReview, rounds) {
+  const blocking = (rev) => ((rev && rev.findings) || []).filter((f) => f.severity === 'critical' || f.severity === 'major')
+  const first = blocking(firstReview)
+  const last = (rounds || []).length ? blocking(finalReview) : []
+  const n = (slices || []).length
+  return {
+    slices: n,
+    hard_slices: (slices || []).filter((s) => s.risk !== 'routine').length,
+    first_review_blocking: first.length,
+    first_review_blocking_per_slice: n ? +(first.length / n).toFixed(2) : null,
+    requirement_gaps: ((firstReview && firstReview.coverage) || []).filter((c) => c.status === 'partial' || c.status === 'missing').length,
+    after_patch_blocking: (rounds || []).length ? last.length : null,
+    after_patch_re_raised: last.filter((f) => f.re_raises).length,
+    after_patch_new: last.filter((f) => !f.re_raises).length,
+  }
 }
 
 // Seconds per phase, summed over its lanes, plus the run's wall clock so far. Lanes
@@ -305,13 +418,19 @@ function namespaced(stage, qs) {
 // A finding is folded in when the document changed, not when a reviewer says so. Every
 // finding leaves at least a row in the fold-in record, so a review with findings must
 // report a NEW commit (not the writer's, not the previous round's) whose `git show --stat`
-// lists the document. Returns null when that holds, else what is missing.
-function docEditUnproven(findingCount, sha, stat, docPath, priorSha) {
+// lists the document. A document that is not committed proves itself by its sha256 instead
+// (`tracked` false): it must differ from the one before. Returns null when that holds, else
+// what is missing.
+function docEditUnproven(findingCount, sha, stat, docPath, priorSha, tracked) {
   if (!findingCount) return null
   const s = String(sha || '').trim()
   const p = String(priorSha || '').trim()
-  if (!s) return 'reported no commit'
-  if (p && (s.startsWith(p) || p.startsWith(s))) return 'reported the previous commit on the document (' + s.slice(0, 8) + '), not a new one'
+  if (!s) return tracked === false ? 'reported no sha256 of the document' : 'reported no commit'
+  if (p && (s.startsWith(p) || p.startsWith(s))) {
+    return tracked === false ? 'reported the document\'s previous sha256 (' + s.slice(0, 8) + '): the file did not change'
+      : 'reported the previous commit on the document (' + s.slice(0, 8) + '), not a new one'
+  }
+  if (tracked === false) return null
   const base = String(docPath || '').split('/').pop()
   if (!base || !statListsDoc(stat, docPath)) return 'showed a `git show --stat` that does not list ' + docPath
   return null

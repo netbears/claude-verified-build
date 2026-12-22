@@ -82,10 +82,11 @@ test('mergePrices keeps every default a partial override does not name', () => {
   assert.equal(q.bogus, undefined)
 })
 
-test('fable is priced above opus on every meter', () => {
+test('prices are the list prices read on 2026-12-22: fable costs twice opus, except for cache reads', () => {
   const P = H.DEFAULT_PRICES
-  for (const k of ['in', 'out', 'cache_read', 'cache_write']) assert.ok(P.fable[k] > P.opus[k], k)
-  assert.equal(P.fable.cache_read, 1.0)
+  for (const k of ['in', 'out', 'cache_write']) assert.equal(P.fable[k], 2 * P.opus[k], k)
+  assert.equal(P.fable.cache_read, P.opus.cache_read)
+  assert.deepEqual(P.sonnet, { in: 2, out: 10, cache_read: 0.1, cache_write: 2.5 })
 })
 
 test('estimateRun never returns NaN or null and sums the lines', () => {
@@ -291,4 +292,82 @@ test('timingByPhase sums agent seconds per phase and keeps the lanes', () => {
   assert.deepEqual(t.agent_seconds_by_phase, { Implement: 12, other: 1 })
   assert.equal(t.run_wall_clock_seconds, 20)
   assert.equal(t.lanes.length, 3)
+})
+
+// ---------------------------------------------------------------------------
+// v2.0.0
+// ---------------------------------------------------------------------------
+const V2 = loadHelpers(['requirementGaps', 'slicesFromPlan', 'longestChain', 'mergeReviews', 'withCoverageFindings', 'patchResultFor',
+  'chunk', 'runMetrics', 'docEditUnproven', 'severityRank', 'sliceArgErrors'])
+
+test('requirementGaps compares ids without case or space, and tells a reasoned gap from a hole', () => {
+  const g = V2.requirementGaps(
+    [{ id: 'R1', text: 'a', where: 's' }, { id: 'R2', text: 'b', where: 's' }, { id: 'R3', text: 'c', where: 's', not_built_because: 'owner step' }],
+    [{ n: 1, covers: [' r1 '] }, { n: 2 }])
+  assert.deepEqual(g.unexplained.map((r) => r.id), ['R2'])
+  assert.deepEqual(g.explained.map((r) => r.id), ['R3'])
+  assert.deepEqual(V2.requirementGaps(undefined, undefined), { explained: [], unexplained: [] })
+})
+
+test('slicesFromPlan makes slices the orchestrator\'s own validator accepts, and treats a missing risk as hard', () => {
+  const out = V2.slicesFromPlan({ global_constraints_lines: '5-9', tasks: [
+    { n: 1, title: 'a', files: ['a.js'], lines: '10-20', covers: ['R1', 'R2'], risk: 'routine', done_when: 'x' },
+    { n: 2, title: 'b', files: ['b.js'], lines: '', covers: [], done_when: ' ' }] }, 'p.md', 's.md')
+  assert.deepEqual(out.map((s) => [s.id, s.risk]), [['t1', 'routine'], ['t2', 'hard']])
+  assert.match(out[0].prompt, /R1, R2/)
+  assert.match(out[0].prompt, /`s\.md`/)
+  assert.ok(out[1].done_when.length > 10)
+  assert.deepEqual(V2.sliceArgErrors(out, 15), [])
+})
+
+test('sliceArgErrors refuses a risk it does not know and accepts none', () => {
+  const s = { id: 's1', title: 'a', prompt: 'p', files: [], done_when: 'd' }
+  assert.match(V2.sliceArgErrors([{ ...s, risk: 'easy' }], 15)[0], /risk "easy"/)
+  for (const risk of ['hard', 'routine', undefined]) assert.deepEqual(V2.sliceArgErrors([{ ...s, risk }], 15), [])
+})
+
+test('mergeReviews keeps both sets of findings apart, needs both to have read the diff, and keeps the tree state verbatim', () => {
+  const hunt = { clean: false, diff_reviewed: true, executed: true, dirty_paths: ' M a.js', findings: [{ id: 'F1', severity: 'major' }], summary: 'h' }
+  const trace = { clean: false, diff_reviewed: true, executed: false, findings: [{ id: 'F1', severity: 'minor', requirement: 'R2' }], summary: 't',
+    coverage: [{ id: 'R1', status: 'met' }, { id: 'R2', status: 'partial', requirement: 'x', evidence: 'e' }, { id: 'R3', status: 'missing', requirement: 'y', evidence: 'e' }] }
+  const m = V2.mergeReviews(trace, hunt)
+  assert.deepEqual(m.findings.map((f) => f.id), ['F1', 'Q-F1', 'Q-req-R3'], 'R2 already has its finding')
+  assert.equal(m.executed, true)
+  assert.equal(m.dirty_paths, ' M a.js')
+  assert.equal(V2.mergeReviews({ ...trace, diff_reviewed: false }, hunt).diff_reviewed, false)
+  assert.equal(V2.mergeReviews(null, hunt), hunt)
+  assert.equal(V2.mergeReviews(null, null), null)
+  assert.equal(V2.mergeReviews(trace, null).executed, false)
+})
+
+test('patchResultFor matches the full id, then the short one, and never guesses between two', () => {
+  const r = (finding_id) => ({ finding_id })
+  assert.equal(V2.patchResultFor([r('r0:F1')], 'r0:F1', ['r0:F1']).finding_id, 'r0:F1')
+  assert.equal(V2.patchResultFor([r('F1')], 'r0:F1', ['r0:F1', 'r0:F2']).finding_id, 'F1')
+  assert.equal(V2.patchResultFor([r('F1')], 'r1:F1', ['r0:F1', 'r1:F1']), null)
+  assert.equal(V2.patchResultFor(null, 'r0:F1', ['r0:F1']), null)
+})
+
+test('chunk and longestChain', () => {
+  assert.deepEqual(V2.chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])
+  assert.deepEqual(V2.chunk([], 2), [])
+  assert.equal(V2.longestChain([{ slices: [1, 2] }, { slices: [1] }]), 2)
+  assert.equal(V2.longestChain([]), 0)
+})
+
+test('runMetrics counts blocking findings only, and what a patch round left behind', () => {
+  const f = (severity, re_raises) => ({ severity, ...(re_raises ? { re_raises } : {}) })
+  const m = V2.runMetrics([{ risk: 'routine' }, {}], { findings: [f('critical'), f('major'), f('minor')], coverage: [{ status: 'missing' }] },
+    { findings: [f('major', 'r0:F1'), f('major'), f('minor')] }, [{}])
+  assert.deepEqual(m, { slices: 2, hard_slices: 1, first_review_blocking: 2, first_review_blocking_per_slice: 1, requirement_gaps: 1,
+    after_patch_blocking: 2, after_patch_re_raised: 1, after_patch_new: 1 })
+  assert.equal(V2.runMetrics([{}], { findings: [] }, { findings: [] }, []).after_patch_blocking, null)
+  assert.equal(V2.runMetrics([], null, null, []).first_review_blocking_per_slice, null)
+})
+
+test('docEditUnproven: an untracked document proves its edit by a new sha256', () => {
+  assert.equal(V2.docEditUnproven(1, 'bbb', '', '.verified-build/specs/x.md', 'aaa', false), null)
+  assert.match(V2.docEditUnproven(1, 'aaa', '', '.verified-build/specs/x.md', 'aaa', false), /did not change/)
+  assert.match(V2.docEditUnproven(1, '', '', '.verified-build/specs/x.md', 'aaa', false), /no sha256/)
+  assert.equal(V2.docEditUnproven(0, '', '', 'x', 'aaa', false), null)
 })

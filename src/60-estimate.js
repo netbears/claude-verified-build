@@ -1,29 +1,35 @@
 // ---------------------------------------------------------------------------
-// Token profile per agent, in MILLIONS of tokens: cache reads, cache writes,
-// output. Measured over six runs on one repo, 9–11 Sep 2026 (262 agents, ~2.3B
-// cached-read tokens, reconstructed from every agent's transcript). The front
-// half (spec/plan writers, document reviewers, fold-ins, recorder) had not run
-// when this was written; those rows are ASSUMPTIONS and are labelled so in the
-// estimate. Refine them from a run's transcripts once there are some.
+// Token profile per agent, in MILLIONS of tokens: cache reads, cache writes, output.
+// Means over 1,848 agents of 117 runs on four repos (20 Nov to 22 Dec 2026), taken from
+// each agent's transcript. Every one of those agents ran as the default workflow agent
+// and read plans that held the code, so: rows marked measured:false are lanes whose job
+// changed in v2.0.0, set from the closest lane that was measured (named on the row), and
+// the worker agent's smaller start is NOT in any row, which makes the estimate high
+// rather than low.
 // ---------------------------------------------------------------------------
+const CONTRACT = PLAN_STYLE === 'contract'
+// What a document review takes depends on who does it: on the same specs Fable wrote more
+// than twice what Opus did (27 and 7 reviews).
+const SPEC_REVIEW_TOKENS = DOC_JUDGE === 'fable' ? { cache: 18.0, write: 0.36, out: 0.120 } : { cache: 9.7, write: 0.21, out: 0.053 }
+const CODE_PLAN_REVIEW_TOKENS = DOC_JUDGE === 'fable' ? { cache: 23.4, write: 0.44, out: 0.119 } : { cache: 18.2, write: 0.42, out: 0.075 }
+// Per slice: the 99 implementers that had no plan, and the 582 that had one with code.
+const IMPLEMENT_TOKENS = CONTRACT || FROM === 'slices' ? { cache: 3.3, write: 0.136, out: 0.027 } : { cache: 1.2, write: 0.111, out: 0.008 }
 const PROFILE = {
-  recon: { model: CODER, cache: 5.5, write: 0.2, out: 0.017, measured: true },
-  slice: { model: JUDGE, cache: 1.0, write: 0.2, out: 0.015, measured: true },
-  implement: { model: CODER, cache: 13.0, write: 0.17, out: 0.025, measured: true },   // per slice
-  review: { model: JUDGE, cache: 17.0, write: 0.45, out: 0.011, measured: true },      // per adversarial pass (now also runs the check)
-  patch: { model: CODER, cache: 12.0, write: 0.08, out: 0.030, measured: true },       // per patched finding
-  // The five document rows follow docWriter / docJudge, so the cost gate prices the run
-  // the caller actually asked for: on the default tiers this is what it always was, and
-  // a `docWriter:'opus', docJudge:'fable'` run shows its front half at roughly double
-  // before a line of code is written. plan_index stays on the CODER tier deliberately —
-  // it only re-measures line numbers in a document that already exists.
-  spec: { model: DOC_WRITER, cache: 10.0, write: 0.3, out: 0.030, measured: false },     // on the CODER tier since v1.5.0
-  doc_review: { model: DOC_JUDGE, cache: 18.0, write: 0.4, out: 0.035, measured: false },// reviews AND folds in (spec 7.6+4.7M / plan 19+6.5M cache measured as two lanes on 2026-09-11)
-  plan_doc: { model: DOC_WRITER, cache: 20.0, write: 0.4, out: 0.060, measured: false }, // on the CODER tier since v1.5.0
-  plan_review: { model: DOC_JUDGE, cache: 25.0, write: 0.4, out: 0.020, measured: false },
-  answers: { model: DOC_JUDGE, cache: 8.0, write: 0.2, out: 0.015, measured: false },
-  plan_index: { model: CODER, cache: 1.5, write: 0.05, out: 0.003, measured: false },
-  probe: { model: CODER, cache: 0.01, write: 0.005, out: 0.0002, measured: false },      // per model probed
+  probe: { model: LIGHT, cache: 0, write: 0.047, out: 0.0001, measured: true },            // per model probed
+  recon: { model: LIGHT, cache: 0.55, write: 0.085, out: 0.008, measured: true },
+  spec: { model: DOC_WRITER, cache: 9.1, write: 0.36, out: 0.097, measured: true },
+  doc_review: { model: DOC_JUDGE, ...SPEC_REVIEW_TOKENS, measured: true },
+  // A contract: the spec writer's row, its cache reads up by a third for the wider read.
+  plan_doc: { model: DOC_WRITER, ...(CONTRACT ? { cache: 12.0, write: 0.40, out: 0.100 } : { cache: 49.3, write: 0.91, out: 0.239 }), measured: !CONTRACT },
+  plan_review: { model: DOC_JUDGE, ...(CONTRACT ? SPEC_REVIEW_TOKENS : CODE_PLAN_REVIEW_TOKENS), measured: !CONTRACT },
+  answers: { model: DOC_JUDGE, cache: 2.2, write: 0.145, out: 0.032, measured: true },
+  plan_index: { model: LIGHT, cache: 0.12, write: 0.059, out: 0.002, measured: true },
+  slice: { model: JUDGE, cache: 0.58, write: 0.096, out: 0.019, measured: true },
+  // Every measured implementer was on Sonnet, so the row on any other model is an assumption.
+  implement_routine: { model: coderFor({ risk: 'routine' }), ...IMPLEMENT_TOKENS, measured: coderFor({ risk: 'routine' }) === LIGHT },
+  implement_hard: { model: coderFor({ risk: 'hard' }), ...IMPLEMENT_TOKENS, measured: coderFor({ risk: 'hard' }) === LIGHT },
+  review: { model: CODE_JUDGE, cache: 5.1, write: 0.20, out: 0.029, measured: CODE_JUDGE === JUDGE },   // per review pass
+  patch: { model: PATCHER, cache: 1.1, write: 0.087, out: 0.012, measured: false },         // per patched finding; was one Sonnet agent each
 }
 
 function priceOf(prices, model) {

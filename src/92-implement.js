@@ -16,9 +16,16 @@ function outOfBudget(stage, extra) {
 }
 if (!budgetLeft(60000)) return outOfBudget('implement')
 
+// What a build leaves in the repo has to make sense to someone who never saw the run.
+// (Measured: review ids in the commit subjects of a public repo were a blocking finding in
+// two runs, and the engine's own patch prompt had asked for them.)
+const HYGIENE_RULE = 'Commit messages, code comments, changelogs and docs are read by people who never saw this run: no finding ids,\n' +
+  '  slice or task numbers, "review round" or names of these agents in them' +
+  (TRACK_DOCS ? ', and no plan section numbers unless this repo already cites its documents that way.' : ', and never the plan, the spec or their paths: they are not in this repo.')
+
 function implPrompt(s, landedSiblings) {
   return [
-    'You are the IMPLEMENTER. Write the code for the ONE slice below and commit it.',
+    'You are the IMPLEMENTER. Write the code for the ONE slice below, prove it, and commit it.',
     '',
     'THE TASK IN BRIEF (context — do NOT implement any of it beyond your slice; obey every constraint in it):',
     TASK_BRIEF,
@@ -34,11 +41,28 @@ function implPrompt(s, landedSiblings) {
       landedSiblings.map((d) => d.slice.id + ' (' + d.slice.title + ')').join(', ') +
       '.\nTheir work is in the tree. Build on it; do not revisit, revert or re-do it.\n'
       : ''),
+    (PLAN_SLICES && PLAN_STYLE === 'contract'
+      ? 'THE PLAN SECTION IS A CONTRACT: it fixes what must be true, the names, the wiring and the tests, and leaves the\n' +
+        'code to you. Every numbered Behaviour line is a test you write and watch fail first. Read the code around your\n' +
+        'change before you write: the helpers, fixtures and patterns that already exist are the ones to use.\n'
+      : ''),
     DOCTRINE_TDD,
+    'WHEN THE BRIEF AND THE TREE DISAGREE:',
+    '- A wrong line number, a renamed helper, a missing import, a small gap the slice cannot work without: put it right in',
+    '  your own files and list it in `deviations`.',
+    '- An interface other slices rely on, a requirement you would have to drop or change, a new dependency nobody named:',
+    '  do not improvise. Build what stands without it, and report the rest in `not_done` with what you found.',
+    '- Something wrong that this slice did not cause and does not need: leave it, and say so in notes.',
+    '',
     'RULES:',
     '- Implement this slice and nothing else. Return exactly one entry in slice_results.',
     '- Touch only the files your slice declares. If you genuinely must touch another, do it and SAY SO in notes.',
-    '- Follow the repo\'s own conventions. Read its CLAUDE.md / AGENTS.md first if it has one.',
+    '- Follow the repo\'s own conventions: its CLAUDE.md, if it is not in your context already, and AGENTS.md.',
+    '- Before you change code that works, write down the inputs it handles today that your change could touch, and run them',
+    '  before and after. Code that reads input of unbounded size must stay roughly linear: time it at two sizes.',
+    '- BEFORE YOU REPORT, go through the slice line by line against `git show`: every behaviour has code that delivers it, a',
+    '  caller that reaches it and a test that would fail without it. What does not goes in `not_done`; a gap you name costs',
+    '  a line, one a reviewer finds costs a round.',
     '- ' + TEST_LINE,
     (HAS_CHECKS
       ? '- Where the repo has a real test suite, write the test first, watch it fail, then make it pass. Where its\n' +
@@ -53,6 +77,9 @@ function implPrompt(s, landedSiblings) {
     '  staged into your commit, and `git commit -- <files>` commits only the paths you name. Never `git add -A`,',
     '  `git add .` or `git commit -a`: a sweep commits their half-written work under your name. If git fails on',
     '  `index.lock`, wait a moment and retry; do not delete the lock.',
+    '- ' + HYGIENE_RULE,
+    '- Commit on the branch checked out in this directory. Never make a branch or a worktree of your own for the work: what',
+    '  is not on this branch is not in the build.',
     '- Do NOT push. Do NOT merge or rebase branches. Do NOT amend commits you did not make. Do NOT stash, reset or',
     '  check out anything: the tree is shared.',
     '- If the check fails on a file outside your slice that you did not touch, another implementer may be mid-edit:',
@@ -73,7 +100,7 @@ async function implementGroup(group) {
     const impl = await callAgent(implPrompt(s, landed), {
       label: 'impl:' + s.id,
       phase: 'Implement',
-      model: CODER,
+      model: coderFor(s),
       effort: EFFORT,
       schema: IMPL_SCHEMA,
     })

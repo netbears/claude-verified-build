@@ -46,23 +46,25 @@ const PLAN_PATH_IN = String(input.plan || '').trim()
 // pauseForOwner:false restores the fully autonomous run: the recommended option stands.
 // The cost gate. Before the first implementer runs, the engine computes what the rest of
 // the run would cost at Anthropic's first-party API list prices (a non-subscription
-// licence) from a per-agent token profile measured over six runs, and RETURNS EARLY with
+// licence) from a measured per-agent token profile, and RETURNS EARLY with
 // it unless approveEstimate:true was passed (or maxUsd covers the expected figure). The
 // orchestrator shows it to the user and resumes the same run; everything before the gate
 // replays from cache. Subscription users are not billed per token — the figure is what
 // the run would cost at list prices, which is still the honest measure of its size.
 const APPROVE_ESTIMATE = input.approveEstimate === true
 const MAX_USD = Number(input.maxUsd) > 0 ? Number(input.maxUsd) : null
-// USD per million tokens, Anthropic first-party API list prices (cached 2026-06-24):
-// input / output / cache read (0.1x input) / cache write (5-minute, 1.25x input).
+// USD per million tokens, Anthropic first-party API list prices (read 2026-12-22):
+// input / output / cache read / cache write (5-minute, 1.25x input). Cache reads are no
+// longer a flat 0.1x of input: Opus is exactly 2x Sonnet on every meter, and Fable reads
+// its cache at the Opus rate, so what a stronger model costs is mostly its output.
 // Override with args.prices = { sonnet: {...}, opus: {...}, fable: {...} } when the
 // list changes; an override is merged PER FIELD, so `{sonnet: {in: 3}}` changes one
 // number and keeps the rest — replacing the whole row used to turn every cost into
 // null, and a null total passed any maxUsd.
 const DEFAULT_PRICES = {
-  sonnet: { in: 2, out: 10, cache_read: 0.20, cache_write: 2.50 },
-  opus: { in: 5, out: 25, cache_read: 0.50, cache_write: 6.25 },
-  fable: { in: 10, out: 50, cache_read: 1.00, cache_write: 12.50 },
+  sonnet: { in: 2, out: 10, cache_read: 0.10, cache_write: 2.50 },
+  opus: { in: 4, out: 20, cache_read: 0.20, cache_write: 5.00 },
+  fable: { in: 8, out: 40, cache_read: 0.20, cache_write: 10.00 },
 }
 const PRICES = mergePrices(DEFAULT_PRICES, input.prices)
 const PAUSE_FOR_OWNER = input.pauseForOwner !== false
@@ -90,30 +92,68 @@ const SHARED_CONTEXT_IN = String(input.sharedContext || '').trim()
 const TASK_SUMMARY_IN = String(input.taskSummary || '').trim()
 if (FROM !== 'slices' && (SHARED_CONTEXT_IN || TASK_SUMMARY_IN)) log('ignoring args.sharedContext / args.taskSummary: read only when from:"slices"')
 const MAX_PATCH_PER_ROUND = 15
-const CODER = 'sonnet'
+// One patcher takes every finding of a group that shares a file, up to this many.
+const MAX_FINDINGS_PER_PATCHER = 5
+// The two pinned tiers. LIGHT does the mechanical lanes (recon, the plan index) and the
+// slices marked routine; JUDGE cuts slices when no plan did.
+const LIGHT = 'sonnet'
 const JUDGE = 'opus'
-// The five DOCUMENT lanes — spec writer, plan writer, both document reviewers, and the
-// author that records the owner's answers — ride on their own two knobs, defaulting to
-// the pinned tiers so an unqualified run is exactly what it was before v1.7.0. Raising
-// them (`docWriter:'opus', docJudge:'fable'`) buys stronger design without touching the
-// implement lane, where the token volume actually is: the front half is ~10 agents, the
-// back half is one per slice plus one per patched finding, each re-reading the repo.
 // A value the engine does not know is refused OUT LOUD and the default stands: a typo
 // silently meaning "the default" is how a run gets reported as having been reviewed by
 // a model that never saw it.
 const MODEL_ALIASES = ['sonnet', 'opus', 'fable']
-function pickModel(raw, dflt, what) {
+function pickModel(raw, dflt, what, extra) {
   const m = String(raw == null ? '' : raw).trim().toLowerCase()
   if (!m) return dflt
-  if (MODEL_ALIASES.includes(m)) return m
-  log('ignoring ' + what + ':"' + m + '" — not one of ' + MODEL_ALIASES.join(' / ') + '; that lane stays on ' + dflt)
+  if (MODEL_ALIASES.includes(m) || (extra || []).includes(m)) return m
+  log('ignoring ' + what + ':"' + m + '" — not one of ' + [...(extra || []), ...MODEL_ALIASES].join(' / ') + '; that lane stays on ' + dflt)
   return dflt
 }
-const DOC_WRITER = pickModel(input.docWriter, CODER, 'docWriter')
+// The five DOCUMENT lanes: spec writer, plan writer, both document reviewers, and the
+// author that records the owner's answers. The writer moved to Opus in v2.0.0: with the
+// code gone from the plan, an Opus contract costs about half of what the Sonnet plan did.
+const DOC_WRITER = pickModel(input.docWriter, 'opus', 'docWriter')
 const DOC_JUDGE = pickModel(input.docJudge, JUDGE, 'docJudge')
+// Who writes the code. 'auto' (default) routes by the risk each slice declares: `routine`
+// goes to Sonnet, anything else — including a slice that declares nothing — to Opus, since
+// the implementer now does the thinking a plan full of code used to do. A model name puts
+// every implementer and patcher on it. Patchers are on Opus under 'auto': a patch lands
+// in code that just failed a review, which is never routine.
+const CODER = pickModel(input.coder, 'auto', 'coder', ['auto'])
+const PATCHER = CODER === 'auto' ? 'opus' : CODER
+function coderFor(slice) {
+  if (CODER !== 'auto') return CODER
+  return slice && slice.risk === 'routine' ? LIGHT : 'opus'
+}
+// Who attacks the diff (both first reviews and the re-review).
+const CODE_JUDGE = pickModel(input.codeJudge, JUDGE, 'codeJudge')
+// How many agents make the first review: 2 = one traces every requirement to code and a
+// test, the other hunts defects and runs the check, in parallel. 1 = one agent does both,
+// the default when the orchestrator wrote the slices: there is no spec whose requirements
+// could have got lost on the way, and a second reviewer is a third of a small run's cost.
+const REVIEW_LENSES = [1, 2].includes(Number(input.reviewLenses)) ? Number(input.reviewLenses) : (FROM === 'slices' ? 1 : 2)
+// What the plan holds. 'contract' (default): requirements, interfaces, behaviours, tests
+// by name, wiring; no code bodies. 'code': the superpowers plan with complete code, what
+// every run before v2.0.0 did. Measured over 77 plans: the code in a plan was 1.2 to 1.4
+// times the size of the diff that was finally merged, written serially by one agent in a
+// median 50 minutes, and plan plus plan review were 57% of all spend.
+const PLAN_STYLE = input.planStyle === 'code' ? 'code' : 'contract'
+// Where the engine's own documents live: true = committed in the repo, false = in a
+// self-ignoring `.verified-build/` folder, never committed. Unset: Recon decides from the
+// repo (a public repo, or one whose tests refuse tracked plans, must not get them).
+const TRACK_DOCS_IN = typeof input.trackDocs === 'boolean' ? input.trackDocs : null
+// The agent type every lane runs as: a worker with the handful of tools the lanes use. The
+// default workflow agent starts with about 47,000 tokens of tool, skill and connector
+// listings, which every turn re-reads (18% of all spend over 117 runs); this one starts
+// with well under half of that and still gets the repo's CLAUDE.md. '' or false = the
+// default agent. A type that is not installed stops the run at the probe with a message
+// that says so. It is never swapped silently: a resume replays only up to the first call
+// that failed, so a swallowed failure at the probe would make every resume pay for the
+// documents again.
+const AGENT_TYPE = input.agentType === false ? '' : String(input.agentType == null ? 'verified-build-worker' : input.agentType).trim()
 // Every model this run will use as a PRIMARY, in a stable order: what the probe phase
 // checks and what the estimate prices its probes at.
-const PRIMARY_MODELS = [...new Set([CODER, JUDGE, DOC_WRITER, DOC_JUDGE])]
+const PRIMARY_MODELS = [...new Set([LIGHT, JUDGE, DOC_WRITER, DOC_JUDGE, PATCHER, CODE_JUDGE])]
 const EFFORT = ['low', 'medium', 'high', 'xhigh', 'max'].includes(input.effort) ? input.effort : 'high'
 // One trivial call per primary model before anything is spent. On an API-key (non-
 // subscription) account a model alias may be disabled for the organisation, and the

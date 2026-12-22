@@ -1,5 +1,7 @@
 // ---------------------------------------------------------------------------
-// Slice — the plan's tasks become file-disjoint slices.
+// Slice — the plan's tasks become slices. When the engine wrote the plan, its index already
+// holds everything a slice is, so the engine converts it and no agent runs. The slicer lane
+// is for a finished plan or a bare task the engine did not write.
 // ---------------------------------------------------------------------------
 phase('Slice')
 
@@ -9,8 +11,16 @@ const PLAN_INDEX = planDoc
     planDoc.tasks.map((t) => '  Task ' + t.n + ' — ' + t.title + ' — files: ' + (t.files || []).join(', ') + ' — lines ' + t.lines).join('\n')
   : (PLAN_PATH ? 'THE PLAN DOCUMENT: ' + PLAN_PATH + ' — read it and index its tasks yourself.' : '')
 
-// The orchestrator's slices go to the implementers as given: the five fields the slicer
-// would have returned, nothing invented on top. uncovered stays empty — scope the
+// A plan the engine wrote is converted when its tasks pass the same check the
+// orchestrator's slices do; one that fails it (more tasks than maxSlices, a task with no
+// title) goes to the slicer, which can merge and repair.
+const planSlices = planDoc ? slicesFromPlan(planDoc, PLAN_PATH, SPEC_PATH) : []
+const planSliceErrors = planDoc ? sliceArgErrors(planSlices, MAX_SLICES) : []
+if (planSliceErrors.length) log('the plan\'s tasks cannot be used as slices as they are, so the slicer runs: ' + planSliceErrors.join('; '))
+const PLAN_SLICES = planDoc && !planSliceErrors.length ? planSlices : null
+
+// The orchestrator's slices go to the implementers as given, nothing invented on top; one
+// that declares no risk counts as hard. uncovered stays empty — scope the
 // orchestrator left out is theirs to know, not a slicer's admission.
 let plan
 if (SLICES_IN) {
@@ -20,11 +30,23 @@ if (SLICES_IN) {
     slices: SLICES_IN.map((s) => ({
       id: String(s.id).trim(), title: String(s.title).trim(), prompt: String(s.prompt).trim(),
       files: (s.files || []).map((f) => String(f).trim()), done_when: String(s.done_when).trim(),
+      ...(s.risk ? { risk: s.risk } : {}),
     })),
     uncovered: [],
     notes: [],
   }
   log('slices: ' + plan.slices.length + ' from the orchestrator — no slicer lane')
+} else if (PLAN_SLICES) {
+  const gaps = requirementGaps(planDoc.requirements, planDoc.tasks)
+  plan = {
+    shared_context: String(planDoc.shared_context || '').trim(),
+    task_summary: String(planDoc.task_summary || '').trim(),
+    slices: PLAN_SLICES,
+    uncovered: gaps.unexplained.map((r) => r.id + ' (' + r.where + '): ' + r.text),
+    notes: gaps.explained.map((r) => 'left outside the build: ' + r.id + ' — ' + r.text + ' (' + r.not_built_because + ')'),
+  }
+  log('slices: ' + plan.slices.length + ', one per plan task — no slicer lane; ' + (planDoc.requirements || []).length + ' requirement(s) in the ledger, ' +
+    gaps.unexplained.length + ' without a task')
 } else {
   plan = await callAgent(
   [
@@ -90,6 +112,10 @@ if (SLICES_IN) {
     'entry there makes the run not ok, so it holds ONLY dropped scope — never a caveat, a dependency note or a',
     'sentence saying nothing was dropped. Everything of that kind goes in `notes`.',
     '',
+    'Give every slice a `risk`: "routine" goes to a smaller model, "hard" to a stronger one. Routine is for work a',
+    'competent engineer would get right from the text alone (mechanical edits, configuration, copy, one more case of an',
+    'existing pattern). In doubt, hard.',
+    '',
     'Write no code. Make no commits.',
   ].join('\n'),
     { label: 'slice', phase: 'Slice', model: JUDGE, effort: EFFORT, schema: PLAN_SCHEMA }
@@ -100,10 +126,10 @@ if (!plan || !plan.slices || !plan.slices.length) {
   return { ok: false, stage: 'plan', error: 'planner returned no slices', plan, recon: recon }
 }
 
-// With the orchestrator's slices no slicer carried Recon's notes into the shared context,
-// so the engine appends them itself: the check command, the layout and the conventions are
-// what every cold implementer would otherwise spend three tool calls rediscovering.
-const RECON_NOTES = SLICES_IN
+// Without a slicer nobody carried Recon's notes into the shared context, so the engine
+// appends them itself: the check command, the layout and the conventions are what every
+// cold implementer would otherwise spend three tool calls rediscovering.
+const RECON_NOTES = SLICES_IN || PLAN_SLICES
   ? [
     'WHAT RECON ESTABLISHED — trust this and do not re-derive it:',
     'repo: ' + (recon.ecosystem || 'unknown') + ' on branch ' + (recon.branch || '?') + ' @ ' + BASE.slice(0, 8),
@@ -116,8 +142,8 @@ const RECON_NOTES = SLICES_IN
 // slicer's shared_context is a cold agent's reading of the repo, the orchestrator's is a
 // constraint ("never touch vendor/"), and a constraint silently dropped because the
 // slices were left to the engine is the failure the ignore-out-loud rule exists to stop.
-const SHARED = SLICES_IN
-  ? [SHARED_CONTEXT_IN, RECON_NOTES].filter(Boolean).join('\n\n')
+const SHARED = SLICES_IN || PLAN_SLICES
+  ? [SLICES_IN ? SHARED_CONTEXT_IN : plan.shared_context, RECON_NOTES].filter(Boolean).join('\n\n')
   : [FROM === 'slices' ? SHARED_CONTEXT_IN : '', String(plan.shared_context || '')].filter(Boolean).join('\n\n')
 // What implementers and patchers see instead of the full task: every agent that carried
 // the whole brief re-read it on every turn (plan C: 53 agents, a 4,200-line plan each).
@@ -134,14 +160,15 @@ if (plan.uncovered && plan.uncovered.length) {
 }
 
 const groups = groupByFileConflict(plan.slices)
-const biggestGroup = groups.reduce((n, g) => Math.max(n, g.slices.length), 0)
+const biggestGroup = longestChain(groups)
 // The plan block the cost-gate pause, an out-of-budget stop and the final report carry.
 function planReport() {
   return { slices: plan.slices, groups: groups.length, largest_group: biggestGroup, uncovered: plan.uncovered || [], notes: plan.notes || [],
-    source: SLICES_IN ? 'orchestrator' : 'slicer' }
+    source: SLICES_IN ? 'orchestrator' : PLAN_SLICES ? 'plan' : 'slicer' }
 }
 log(plan.slices.length + ' slice(s) -> ' + groups.length + ' conflict-free group(s) (largest holds ' +
-  biggestGroup + '), up to ' + WAVE + ' group(s) at a time')
+  biggestGroup + '), up to ' + WAVE + ' group(s) at a time; written by ' +
+  [...new Set(plan.slices.map(coderFor))].map((m) => m + ' x' + plan.slices.filter((x) => coderFor(x) === m).length).join(', '))
 if (groups.length === 1 && plan.slices.length > 2) {
   log('WARNING: all ' + plan.slices.length + ' slices merged into ONE group — their declared files overlap ' +
     'transitively, so nothing can run concurrently. Each slice still gets its own agent; this run ' +
@@ -155,29 +182,34 @@ const spentCounts = {
   probe: PROBE_MODELS ? PRIMARY_MODELS.length : 0,
   recon: 1,
   spec: documents.spec ? 1 : 0,
-  doc_review: documents.spec_reviews.filter((r) => r.review).length + documents.plan_reviews.filter((r) => r.review).length +
+  doc_review: documents.spec_reviews.filter((r) => r.review).length +
     [...documents.spec_reviews, ...documents.plan_reviews].filter((r) => r.edit).length,   // an editor lane is priced like a review
   plan_doc: documents.plan && FROM !== 'plan' ? 1 : 0,
   plan_review: documents.plan_reviews.filter((r) => r.review).length,
   answers: (answersFor('spec').length ? 1 : 0) + (answersFor('plan').length ? 1 : 0),
   plan_index: planReindexed ? 1 : 0,
-  slice: SLICES_IN ? 0 : 1,
+  slice: SLICES_IN || PLAN_SLICES ? 0 : 1,
 }
 const nSlices = plan.slices.length
-// Measured: the first review raised about one finding per slice; ~60% sat at or above
-// "major". The per-round cap and the severity gate bound it from above.
-const patchedPerRound = Math.min(MAX_PATCH_PER_ROUND, Math.max(2, Math.round(nSlices * (PATCH_SEVERITY === 'minor' ? 1.0 : PATCH_SEVERITY === 'critical' ? 0.25 : 0.6))))
+// Measured over 107 reviewed runs: 0.66 blocking findings per slice where nobody had
+// written a design, 0.10 to 0.30 where somebody had. Two at least, because the second
+// first-review lens is new and exists to find more.
+const perSlice = PATCH_SEVERITY === 'critical' ? 0.1 : (FROM === 'slices' ? 0.66 : 0.3) * (PATCH_SEVERITY === 'minor' ? 2 : 1)
+const patchedPerRound = Math.min(MAX_PATCH_PER_ROUND, Math.max(2, Math.round(nSlices * perSlice)))
+const nRoutine = plan.slices.filter((x) => x.risk === 'routine').length
 const aheadCounts = {
-  implement: nSlices,
-  review: 1 + MAX_ROUNDS,
+  implement_hard: nSlices - nRoutine,
+  implement_routine: nRoutine,
+  review: REVIEW_LENSES + MAX_ROUNDS,
   patch: MAX_ROUNDS * patchedPerRound,
 }
 const est = estimateRun(PROFILE, PRICES, spentCounts, aheadCounts)
 const estimate = {
   currency: 'USD',
-  basis: 'Anthropic first-party API list prices (a non-subscription licence), cached 2026-06-24; per-agent token profile measured over six runs on 2026-09-09..11. Subscription users are not billed per token: this is the size of the run at list prices.',
+  basis: 'Anthropic first-party API list prices (a non-subscription licence), read 2026-12-22; per-agent token profile measured over 117 runs, 2026-11-20..12-22. Subscription users are not billed per token: this is the size of the run at list prices.',
   prices_per_mtok: PRICES,
   slices: nSlices,
+  hard_slices: nSlices - nRoutine,
   patch_rounds: MAX_ROUNDS,
   expected_patched_findings_per_round: patchedPerRound,
   spent_so_far_usd: est.spent_usd,
@@ -188,7 +220,7 @@ const estimate = {
   of_which_from_unmeasured_assumptions_usd: est.assumed_usd,
   output_tokens_actually_spent_this_turn: budget.spent(),
   breakdown: est.lines,
-  note: 'The low/high band is a fixed 0.6x-1.6x of the expected figure, the rough spread the six measured runs showed; it is not a per-slice-count measurement. A fallback lane (Fable at ~2x Opus) is not in the figure; models.fallbacks.used in the final result says if one ran.',
+  note: 'The low/high band is a fixed 0.6x-1.6x of the expected figure: over 79 planned runs the middle 80% of actual costs lay between 0.63x and 1.45x of what per-lane averages predict. Rows marked measured:false are lanes whose job changed in v2.0.0. A fallback lane is not in the figure; models.fallbacks.used in the final result says if one ran.',
 }
 log('COST ESTIMATE at API list prices: ~$' + est.spent_usd + ' spent so far, ~$' + est.ahead_usd +
   ' ahead ($' + estimate.ahead_low_usd + '–$' + estimate.ahead_high_usd + ') for ' + nSlices + ' slice(s), ' +
@@ -205,7 +237,7 @@ if (!APPROVE_ESTIMATE && !withinCeiling) {
     how_to_resume: 'Show the user the estimate (expected, the low–high band, what is measured vs assumed) and ask whether to ' +
       'proceed. On yes, relaunch this workflow with the SAME script and resumeFromRunId, and args identical plus ' +
       'approveEstimate:true (or maxUsd:<their ceiling>). Every agent before this gate replays from cache. On no, stop: the ' +
-      'documents are committed on the branch and nothing has been implemented.',
+      'documents are ' + (TRACK_DOCS ? 'committed on the branch' : 'in .verified-build/, outside git (copy them before the checkout goes)') + ' and nothing has been implemented.',
     plan: planReport(),
     documents: documentsReport(),
     recon: recon,

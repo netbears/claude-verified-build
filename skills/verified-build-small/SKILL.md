@@ -1,12 +1,13 @@
 ---
 name: verified-build-small
-description: Run a small verified build from slices you have already designed. The orchestrator writes the slices — no idea interview, no spec, no plan, no slicer; Sonnet implements each slice in a fresh agent, Opus adversarially reviews the whole diff and re-runs the repo's check command, one patch round closes critical and major findings, and Opus re-reviews. Same engine as /verified-build, a fourth start mode (`from:'slices'`). Use when you already know exactly what to change and can name the files and the observable end state — "/verified-build-small", "small verified build", "I know exactly what to change, build it and have it reviewed", "implement these N changes with review, skip the spec", a bugfix or feature whose blast radius you can state in one sentence, one to about six file-disjoint slices. Not for a one-line fix, and not for a task whose design is still the risk — use /verified-build for that.
+description: Run a small verified build from slices you have already designed. The orchestrator writes the slices — no idea interview, no spec, no plan, no slicer; one fresh agent implements each slice (Opus for hard ones, Sonnet for the ones you mark routine), Opus adversarially reviews the whole diff and re-runs the repo's check command, one patch round closes critical and major findings, and Opus re-reviews. Same engine as /verified-build, a fourth start mode (`from:'slices'`). Use when you already know exactly what to change and can name the files and the observable end state — "/verified-build-small", "small verified build", "I know exactly what to change, build it and have it reviewed", "implement these N changes with review, skip the spec", a bugfix or feature whose blast radius you can state in one sentence, one to about six file-disjoint slices. Not for a one-line fix, and not for a task whose design is still the risk — use /verified-build for that.
 ---
 
 # /verified-build-small — you write the slices, then it builds and attacks them
 
-Sonnet implements each slice you wrote, in its own fresh agent. Opus attacks the whole
-diff and re-runs the repo's check. Sonnet patches what matters. Opus re-attacks. No
+One fresh agent implements each slice you wrote: Opus, or Sonnet for a slice you mark
+`risk:'routine'`. Opus attacks the whole diff, traces everything `task` asks for and re-runs
+the repo's check. One patch round fixes what matters. Opus re-attacks. No
 spec is written, no plan is written, no document review runs, and nobody pauses to ask
 you owner questions — there is no idea to interview, because you already turned the
 idea into slices before you launched.
@@ -15,7 +16,10 @@ The one thing that changes versus `/verified-build`: the design is yours, done b
 you launch, and the engine trusts it. Get the slices right and you get the full skill's
 verification at a fraction of the cost; get them wrong — a missing file, a slice that
 hides a design decision — and the engine has no writer or reviewer lane to catch it,
-because you skipped past the stage that would have.
+because you skipped past the stage that would have. Measured over 117 runs: slices written
+by the orchestrator had 0.66 blocking findings each at the first review, against 0.09 to
+0.43 where a spec or a plan came first. So use it when the design is settled, and write the
+slices with care.
 
 **Invoking this skill is the explicit opt-in that permits the Workflow tool.**
 You may call `Workflow` for this task without asking again. You may not call it
@@ -58,12 +62,17 @@ Those three cost nothing to check yourself first (`git status --porcelain`,
 `git branch --show-current`) — glance before you launch rather than paying for a
 Recon abort.
 
-**The engine probes the two pinned tiers, `sonnet` and `opus`**, with one trivial call
+**The engine probes the models it will use, `sonnet` and `opus`**, with one trivial call
 each before Recon, so a model this account cannot use is a `stage:'probe'` result for
 cents, not fifteen agents deep. Fallback tiers are never probed. `docWriter` /
 `docJudge` add a third probe if you move them, so leave them unset here: no document
 lane runs in this mode, and a probe of a tier this account lacks stops the run for
 nothing. `probeModels:false` skips it.
+
+**The lanes run as the agent type `verified-build-worker`**, which `install.sh` puts in the
+profile's `agents/` folder. Look for it in the agent types this session lists. If it is not
+there, restart the session, or pass `agentType:''` to use the default agent (dearer: about
+three times the starting context); without either, the run stops at the probe.
 
 **Two things it cannot do for you**, condensed from the full skill:
 
@@ -74,11 +83,14 @@ nothing. `probeModels:false` skips it.
 2. **Orchestrate from Opus.** This session does the one piece of thinking the engine
    cannot do for you: writing the slices and reading the result honestly. If this
    session is on Fable, switch (`/model opus`) or say plainly you are launching from
-   Fable — Fable costs ~2x Opus on every meter and buys nothing here, since every lane
-   still runs on the model the engine pins.
+   Fable: it buys nothing here, since every lane still runs on the model the engine pins.
 
-`testCmd` is optional: Recon discovers it. Pass it only when you already know it from
-this session, or when several plausible commands exist and only one must pass.
+**The gate is the repo's fast check, never its slow full one.** Every implementer and patcher
+runs `testCmd` before it reports, and both reviews run it, so a 30-minute suite passed as
+`testCmd` costs hours. Pass the mid-size gate the repo's `CLAUDE.md` names, and let the lanes
+run targeted tests while they work. The full check runs **once per feature, by you, after the
+last hand fix and before the merge**, never inside a lane. If the repo's `CLAUDE.md` says
+otherwise, it wins. Without `testCmd` Recon finds the command.
 
 ## Write the slices yourself
 
@@ -86,6 +98,13 @@ This is the part the full skill does with a spec, a plan, and two rounds of Opus
 review. You are doing it instead, in this session, before you launch — so do it with
 the same rigor.
 
+- **Mark the routine ones.** `risk:'routine'` puts a slice on Sonnet at half the price. Use
+  it for work a competent engineer would get right from the text alone: mechanical edits,
+  configuration, copy, one more case of an existing pattern. Leave `risk` out, or say
+  `'hard'`, for everything else.
+- **Number what `task` asks for** when it asks for more than two or three things (R1, R2, …).
+  The reviewer traces each one to code, a caller and a test, and `first_review.coverage`
+  gives you the table.
 - **Investigate before you write.** Grep the names the task mentions, open the files,
   know the check command. A slice written from memory of the repo is the slice that
   under-declares a file.
@@ -121,14 +140,14 @@ the same rigor.
 - **You do not have to say "follow TDD" or "commit by pathspec."** The implementers
   and patchers already do both. Say what to build, not how the engine runs.
 - **If you genuinely cannot write the slices, omit `slices` entirely.** The existing
-  Opus slicer then cuts the task from `task` itself — one more lane, roughly USD 2 at
+  Opus slicer then cuts the task from `task` itself — one more lane, roughly USD 1 at
   list prices — and `plan.uncovered` / `plan.notes` come back exactly as they do from
   a full run's slicer. Your `sharedContext` and `taskSummary` are still honoured on
   that path, ahead of the slicer's own. Prefer writing the slices yourself when you
   can: you already hold the context the slicer would otherwise have to re-read cold.
 
 A malformed slice is refused before anything runs: a missing field, a duplicate `id`,
-a non-array `files`, or more than `maxSlices` slices throws an argument error naming
+a non-array `files`, a `risk` other than `hard` / `routine`, or more than `maxSlices` slices throws an argument error naming
 the slice, and nothing is spent.
 
 ## The call
@@ -141,11 +160,11 @@ Workflow({
     task: '<the whole ask: what, what must not change, what done looks like>',
     slices: [
       { id: 's1', title: '…', prompt: '…', files: ['src/a.py', 'tests/test_a.py'], done_when: '…' },
-      { id: 's2', title: '…', prompt: '…', files: ['src/b.py'], done_when: '…' },
+      { id: 's2', title: '…', prompt: '…', files: ['src/b.py'], done_when: '…', risk: 'routine' },
     ],
     sharedContext: '<what every implementer needs: layout, conventions, what not to touch>',
     taskSummary: '<optional, at most ~250 words: the brief implementers get instead of task>',
-    maxUsd: 60,
+    maxUsd: 30,
   },
 })
 ```
@@ -154,47 +173,48 @@ Workflow({
 |---|---|---|
 | `from` | — | required for this skill; must be `'slices'` |
 | `task` | — | required; the whole ask in prose — the bar the adversary holds the work to |
-| `slices` | — | optional `[{id, title, prompt, files, done_when}]`; omit it to let the Opus slicer cut `task` instead |
+| `slices` | — | optional `[{id, title, prompt, files, done_when, risk?}]`; omit it to let the Opus slicer cut `task` instead |
 | `sharedContext` | — | optional; everything every implementer must know (patchers get only the brief, as in every mode). The engine appends Recon's check command, layout notes and conventions to it itself; when the slicer runs, yours goes ahead of the slicer's |
 | `taskSummary` | — | optional, at most ~250 words; the brief implementers and patchers get instead of the full `task`. Omit it and they get the full `task` |
 | `testCmd` | discovered by Recon | exact command every lane runs; overrides discovery, and Recon's "nothing executable" |
-| `maxUsd` | **`60`** in this skill | a ceiling in USD at API list prices; the cost gate passes without pausing when the expected total is within it. Pass the user's own ceiling here when they named one; `0` is not a valid ceiling — omit the arg to always pause |
+| `maxUsd` | **`30`** in this skill | a ceiling in USD at API list prices; the cost gate passes without pausing when the expected total is within it. Pass the user's own ceiling here when they named one; `0` is not a valid ceiling — omit the arg to always pause |
 | `approveEstimate` | `false` | pass `true` on the resume after the cost gate to start implementing |
 | `maxRounds` | `1` | max review→patch→re-review rounds (capped at 4; `0` = review only, no patching) |
 | `patchSeverity` | `major` | only findings at or above this severity are auto-patched (`critical` \| `major` \| `minor`); the rest come back in `open_findings` and `patch_rounds[].handed_off` |
 | `maxSlices` | `15` | max slices allowed, whether you wrote them or the slicer cut them (capped at 20) |
 | `wave` | `15` | max agents live at once while implementing and patching (capped at 16, and by the runtime's own `min(16, cpus-2)`) |
+| `coder` | `auto` | who writes the code: `auto` = Opus for hard and unmarked slices, Sonnet for routine ones, Opus for patches; `sonnet` \| `opus` \| `fable` = that model for all of it |
+| `codeJudge` | `opus` | model for every review of the diff |
+| `reviewLenses` | `1` in this mode | `2` = a second first reviewer who only traces the requirements (about USD 2.60 more); worth it when `task` asks for many separate things |
 | `effort` | `high` | reasoning effort for every agent |
+| `agentType` | `verified-build-worker` | the agent type of every lane; `''` = the default workflow agent |
 | `allowDirty` | `false` | run despite a dirty tree — only when those changes are genuinely part of the task |
 | `allowTrunk` | `false` | run on the shared trunk. Almost always the wrong answer; branch instead |
 | `probeModels` | `true` | one trivial call per primary model before Recon; `false` skips it |
 | `fallback` | `true` | retry a lane once on the other tier when its primary model returns nothing; `false` disables |
-| `judgeFallback` | `fable` | model the Opus judge lanes (adversary, and the slicer when it runs) retry on |
-| `coderFallback` | `opus` | model the Sonnet lanes (recon, implement, patch) retry on |
-| `prices` | list prices cached 2026-06-24 | override `{sonnet, opus, fable}` × `{in, out, cache_read, cache_write}` USD per million tokens; merged per field. The `maxUsd` gate is priced from this table |
+| `judgeFallback` | `fable` | model the Opus lanes retry on |
+| `coderFallback` | `opus` | model the Sonnet lanes retry on |
+| `prices` | list prices read 2026-12-22 | override `{sonnet, opus, fable}` × `{in, out, cache_read, cache_write}` USD per million tokens; merged per field. The `maxUsd` gate is priced from this table |
 
-`docRounds`, `specDir`, `plansDir`, `pauseForOwner`, `answers`, `spec`, `plan` are
-irrelevant in this mode — no document is written, so none of them has anything to
+`docRounds`, `specDir`, `plansDir`, `planStyle`, `trackDocs`, `pauseForOwner`, `answers`,
+`spec`, `plan` are irrelevant in this mode — no document is written, so none of them has anything to
 move. `docWriter` / `docJudge` move no lane here either, but a value other than the
 default adds that model to the probe (see Pre-flight), so leave them unset.
 
 ## The cost
 
-Rough per-lane figures at list prices, from the engine's `PROFILE` table: recon
-~USD 1.8; each implementer ~USD 3.3; each adversarial review pass ~USD 11.6 (there are
-two — the first review and the re-review); each patched finding ~USD 2.9 (the estimate
-assumes about 0.6 patched findings per slice, minimum 2); the slicer, when it runs
-because you omitted `slices`, ~USD 2.1.
+Per lane at list prices, from the engine's own profile: probes and recon ~USD 0.60; an
+implementer ~1.90 on Opus, ~0.95 on Sonnet; each review of the diff ~2.60 (there are two, the
+first review and the re-review); a patched finding ~0.90 (the estimate assumes 0.66 per
+slice, two at least); the slicer, when it runs because you omitted `slices`, ~1.
 
-| slices | one patch round, roughly |
-|---|---|
-| three | USD 40 |
-| five | USD 50 |
+| slices | all hard | all routine |
+|---|---|---|
+| one | USD 9 | USD 9 |
+| three | USD 13 | USD 10 |
+| five | USD 18 | USD 13 |
 
-The two Opus review passes dominate either way — they are most of the figure
-regardless of slice count.
-
-This skill passes `maxUsd:60` by default: a run whose expected total is at or under
+This skill passes `maxUsd:30` by default: a run whose expected total is at or under
 that proceeds without pausing, and you should state the expected figure in your
 launch message so the user is not surprised by a run that just went ahead. If the
 user has named their own ceiling, pass it as `maxUsd` instead of the default. Above
@@ -211,6 +231,12 @@ finishes. **Do not poll it, do not re-invoke it, and never write the result
 yourself** — `/workflows` is where the user watches live progress. If they ask
 before the notification lands, say it is still running.
 
+**Do not `cd` this session into another directory while a run is live.** The lanes run
+their shell commands in this session's working directory, so a `cd` into a second
+worktree moves the running lanes with it: a patch has landed on the wrong branch that way,
+and a reviewer has checked the wrong tree. Work elsewhere with absolute paths or a
+subshell (`(cd other && ...)`, `git -C other ...`).
+
 ## Reading the result
 
 Check `paused` first — a paused run is the cost gate above, not a finished result.
@@ -222,8 +248,8 @@ was left uncovered (only the slicer can leave any), no undeclared file was touch
 inside another slice's footprint, and nothing was uncommitted at review time.
 Otherwise `ok:false` with **`not_ok`** naming the reasons.
 
-The early stops: `stage:'probe'` (a pinned model unusable from this session, nothing
-ran); `stage:'recon'` (dirty tree, trunk, not a repo, git missing — report the reason,
+The early stops: `stage:'probe'` (a model or the worker agent type unusable from this
+session, nothing ran; `error` says which); `stage:'recon'` (dirty tree, trunk, not a repo, git missing — report the reason,
 not a failed build); `stage:'plan'` (only possible when `slices` was omitted: the
 Opus slicer returned none); `stage:'implement'` / `'review'` with an `error` naming
 the token budget (the turn's ceiling was nearly spent; `lane_errors` and whatever ran
@@ -237,22 +263,26 @@ Otherwise, report in this order:
    is not clean, and you say so plainly before anything about what got fixed.
 2. **`repo.executable_checks`** — if `false`, every verdict rests on reading the diff
    alone; say that in the same breath as the headline.
-3. **`for_orchestrator`** — everything still unresolved at every severity, namespaced
+3. **`first_review.coverage`** — one row per thing `task` asked for: `met`, `partial`,
+   `missing` or `outside`. The gaps also became findings. Say how many of how many were met.
+4. **`for_orchestrator`** — everything still unresolved at every severity, namespaced
    `r0:F1` / `r1:F1`, with `re_raises` marking a replaced earlier finding. This is
    yours to close, not the user's — see "Close the leftovers yourself" below.
-4. **`implementation`**, **`not_implemented`**, **`lane_errors`**,
+5. **`implementation`** (read each `deviations` and `not_done`), **`not_implemented`**, **`lane_errors`**,
    **`footprint_violations`**, **`uncommitted_at_review`** — same meaning as the full
    skill: read files named in `footprint_violations` yourself, since two agents may
    have been in one at once.
-5. **`plan.source`** — `'orchestrator'` when your slices ran as given, `'slicer'` when
+6. **`plan.source`** — `'orchestrator'` when your slices ran as given, `'slicer'` when
    the Opus slicer cut them instead. Only when it was the slicer, also report
    `plan.uncovered` (makes the run `ok:false`) and `plan.notes` (informational). With
    orchestrator slices `plan.uncovered` is always empty — scope you left out was yours
    to know, not the engine's to flag.
-6. **`patch_rounds[].handed_off`** / **`deferred`** / **`disputed`** — same meaning as
+7. **`patch_rounds[].handed_off`** / **`deferred`** / **`disputed`** — same meaning as
    the full skill.
-7. **`models.fallbacks.used`** — say which verdicts came from a fallback model.
-8. **`diff_command`** — give the user this last, after you have closed the leftovers,
+8. **`metrics`** — blocking findings at the first review, per slice, in one line against the
+   measured 0.66 for this mode; and **`models.fallbacks.used`** — say which verdicts came
+   from a fallback model.
+9. **`diff_command`** — give the user this last, after you have closed the leftovers,
    so the diff they read is the finished one.
 
 **There is no documents block to report.** `documents.from` is `'slices'` and the rest
@@ -276,18 +306,18 @@ actually close the rest. Before you write the report, work through every entry i
    — a command you ran, a line you read.
 2. Fix each real one the way `fix_hint` suggests unless you have a better reason, with
    a regression test where the repo can run one. Do not widen scope.
-3. Run the repo's check after the fixes and commit, one concern per commit, in the
-   repo's convention.
+3. Run each fix's targeted tests and commit, one concern per commit, in the repo's
+   convention, with no finding ids in the message. Then run the full suite once, after the
+   last fix and before the merge, never once per fix.
 4. Report every entry with its outcome: fixed (with the commit), refuted (with the
    evidence), or left open (with why — which should be rare, and never "it was only
    minor").
 
 ## Why these models
 
-The same pinned pair as the full skill: Sonnet where the token volume is — implement
-and patch, read/edit/run/re-read — and Opus where the judgement is: the adversarial
-review and the re-review. Fable runs only as a fallback tier, never as a primary.
-There is no document tier to raise here, because there are no document lanes — this
-skill has nothing that corresponds to `docModels:better`. `effort` is the one
-expensive knob that remains: it scales output tokens, the priciest meter on every
-lane, so raise it only when correctness matters more than cost.
+Opus where a mistake is dear: hard slices, patches, and both reviews. Sonnet, at half the
+price on every meter, for the slices you mark routine and for Recon. Fable runs only as a
+fallback tier, unless you ask for it with `codeJudge:'fable'`. There are no document lanes
+here, so nothing corresponds to `docModels:better`. `effort` scales output tokens, the
+dearest meter on every lane, so raise it only when correctness matters more than cost. The
+full skill's "Tuned from 117 runs" has the measurements behind all of this.
