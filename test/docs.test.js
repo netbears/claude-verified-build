@@ -54,3 +54,19 @@ test('the worker agent exists under the name the engine asks for, and has the to
   assert.ok(!/^model:/m.test(agent), 'the engine picks the model per lane')
   assert.match(read('install.sh'), /agents\/verified-build-worker\.md/)
 })
+
+// Claude Code forgives an unquoted value with ": " in it; GitHub and every strict YAML reader do not.
+test('the headers of the skills and the agent are plain YAML', () => {
+  for (const f of ['skills/verified-build/SKILL.md', 'skills/verified-build-small/SKILL.md', 'agents/verified-build-worker.md']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', f), 'utf8')
+    const header = /^---\n([\s\S]*?)\n---\n/.exec(text)
+    assert.ok(header, f + ' has no header')
+    for (const line of header[1].split('\n')) {
+      const m = /^([\w-]+): (\S.*)$/.exec(line)
+      assert.ok(m, f + ': not a one-line "key: value": ' + line.slice(0, 80))
+      if (/^(["']).*\1$/.test(m[2])) continue
+      const bad = /: |:$| #|^[-?] |^[[\]{}&*!|>'"%@`#,]/.exec(m[2])
+      assert.ok(!bad, f + ': `' + m[1] + '` breaks strict YAML at "' + (bad && m[2].slice(Math.max(0, bad.index - 30), bad.index + 20)) + '"; reword it or quote the value')
+    }
+  }
+})

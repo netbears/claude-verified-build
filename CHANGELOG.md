@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.2.1 — 2026-12-22
+
+- **The header of `/verified-build` is valid YAML again.** Since v2.1.0 its description held a colon
+  followed by a space, so GitHub showed an error above the page. Claude Code reads such a header
+  anyway, so the skill itself worked. A test now holds the three headers to plain YAML.
+
 ## v2.2.0 — 2026-12-22
 
 **Several runs can work side by side from one session, each in its own git worktree.** A workflow
